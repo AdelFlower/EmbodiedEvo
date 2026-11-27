@@ -1,4 +1,4 @@
-"""Replay the frozen strike policy with quadratic drag on the ball in still air."""
+"""Replay the frozen strike policy with a freely rotating 5 g ball in still air."""
 
 import argparse
 import json
@@ -14,14 +14,27 @@ from . import enter_run_directory
 def replay(app, args):
     # Isaac/PhysX environment modules require a running Kit application.
     import torch
+    from isaaclab.assets import RigidObject
     from isaaclab.utils.math import quat_rotate_inverse
+    from pxr import PhysxSchema, UsdPhysics
 
     from .env import StrikeBallEnv
     from .env_cfg import StrikeBallEnvCfg
     from .ppo_network import FrozenStrikeNetwork
-    from .scene import BALL_RADIUS
+    from .scene import BALL_RADIUS, StrikeBall, spawn_ball
 
     drag_factor = 0.5 * args.air_density * args.drag_coefficient * math.pi * BALL_RADIUS**2
+
+    def spawn_replay_ball(path, cfg, translation, orientation):
+        prim = spawn_ball(path, cfg, translation, orientation)
+        body = prim.GetChild("Ball")
+        UsdPhysics.MassAPI(body).GetMassAttr().Set(0.005)
+        PhysxSchema.PhysxRigidBodyAPI(body).GetLockedRotAxisAttr().Set(0)
+        return prim
+
+    class ReplayBall(StrikeBall):
+        # Keep the shot callback from StrikeBall and the native rigid-body inertia.
+        _initialize_impl = RigidObject._initialize_impl
 
     class AirDragStrikeBallEnv(StrikeBallEnv):
         def _apply_support(self):
@@ -39,6 +52,8 @@ def replay(app, args):
     policy = FrozenStrikeNetwork(bundle, args.device)
 
     cfg = StrikeBallEnvCfg()
+    cfg.scene.ball.spawn.func = spawn_replay_ball
+    cfg.scene.ball.class_type = ReplayBall
     cfg.scene.num_envs, cfg.sim.device, cfg.seed = args.num_envs, args.device, args.seed
     env = AirDragStrikeBallEnv(cfg=cfg)
     try:
