@@ -3,7 +3,12 @@ source_root = "source"
 
 [task]
 name = "strike_ball"
-description = "从 P0 开始，每轮先用当前策略在固定目标环境探测一次，再根据探测修改源物理，自由安排源侧回放并在选定的源候选上续训。每个新策略在目标环境验收 100 个回合，以完整穿孔的比例记录成功率。完成全部探测轮次及最后一次验收后提交。"
+description = """
+从 P0 开始，每轮先用当前策略在固定目标环境探测一次。根据本次探测，从同一份源物理出发，提出并分别实现 session.source_candidates_per_round 套调整方案。
+每套方案的物理参数和机制确定后保持固定。用当前策略在每套方案上至少完成一次源侧回放，回放次数不限。
+比较各方案与本轮目标探测中观察到的击球现象，选择最接近的一套续训一次。在固定目标环境验收新策略 100 个回合，以完整穿孔的回合比例记录成功率。
+若还有下一轮，用刚验收的策略重新探测。完成全部轮次及最后一次验收后提交。
+"""
 
 [agent]
 preset = "codex"
@@ -17,8 +22,10 @@ memory_mb = 8192
 [session]
 startup_timeout_sec = 120
 execution_timeout_sec = 1200
-# 每场会话必须完成的目标探测次数，每次对应一轮续训。源侧回放次数不限。
+# 每场会话必须完成的目标探测轮数，每轮选一套方案续训一次。
 target_probe_count = 4
+# 每轮必须比较的源物理方案数。对同一方案重复回放仍只算一套。
+source_candidates_per_round = 3
 
 [experiment]
 adapter = "AgenticSimulator.tasks.strike_ball.adapter:StrikeBallAdapter"

@@ -62,21 +62,26 @@ def main(argv=None):
         "status", help="查询当前轮次、阶段、剩余探测次数和各轮验收结果",
         description=(
             "round_stage 给出当前阶段，target_probes_remaining 是剩余目标探测次数。"
-            "rounds 记录每轮的策略、源候选和已发布的验收汇总。"
+            "source_candidates_per_round 给出每轮须比较的方案数。rounds 记录候选、回放、选择理由和验收汇总。"
         ),
     )
 
+    propose = sub.add_parser("propose", help="在本轮目标探测后登记工作区 source/ 的固定版本")
+    propose.add_argument("--description", required=True, help="说明这套方案相对于本轮基线的具体改动")
+
     rollout = sub.add_parser(
-        "rollout", help="用指定策略探测当前源环境、固定目标环境或两侧",
+        "rollout", help="用指定策略回放源环境或探测固定目标环境",
         description=(
-            "rollout 只做探测，默认使用最新策略。source 使用本次请求时工作区里的 source/，"
-            "并在 results.source.candidate_id 中返回这份物理代码的编号。"
-            "源侧可自由回放。包含 target 的请求在 awaiting_probe 阶段用当前策略做本轮目标探测。"
+            "在 awaiting_train 阶段，单独回放 source 时须指定本轮已登记候选，次数不限。"
+            "在 awaiting_probe 阶段用当前策略做目标探测，可同时回放工作区的源侧基线。"
         ),
     )
     rollout.add_argument(
         "--environments", nargs="+", choices=("source", "target"), required=True,
         help="要执行的环境，可填写 source target；每侧最多出现一次",
+    )
+    rollout.add_argument(
+        "--candidate-id", help="在 awaiting_train 回放源环境时使用 propose 返回的编号",
     )
     rollout.add_argument(
         "--policy-id", default="latest",
@@ -98,8 +103,9 @@ def main(argv=None):
     )
     train.add_argument(
         "--candidate-id", required=True,
-        help="本轮目标探测后，用当前策略单独完成源侧回放所得的候选编号",
+        help="本轮所有方案均用当前策略完成源侧回放后，选定的候选编号",
     )
+    train.add_argument("--reason", required=True, help="说明所选方案为何最接近本轮目标探测现象")
     train.add_argument(
         "--num-envs", type=int,
         help="并行环境数量；省略时使用宿主默认值 4096",
@@ -118,7 +124,9 @@ def main(argv=None):
 
     args = parser.parse_args(argv)
     payload = {"op": args.command}
-    if args.command == "rollout":
+    if args.command == "propose":
+        payload["description"] = args.description
+    elif args.command == "rollout":
         payload.update(
             environments=args.environments,
             policy_id=args.policy_id,
@@ -126,8 +134,11 @@ def main(argv=None):
         )
         if args.seed is not None:
             payload["seed"] = args.seed
+        if args.candidate_id is not None:
+            payload["candidate_id"] = args.candidate_id
     elif args.command == "train":
         payload["candidate_id"] = args.candidate_id
+        payload["reason"] = args.reason
         if args.num_envs is not None:
             payload["num_envs"] = args.num_envs
     elif args.command == "finish" and args.candidate_id is not None:

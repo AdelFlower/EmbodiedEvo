@@ -38,9 +38,13 @@ private results and GPU access outside the agent container.
   for target probe feedback and `[experiment.target_feedback.validation]` for deployment
   validation feedback. Publish only the fields and artifacts declared for that operation.
 - Complete the number of rounds specified by `session.target_probe_count`. Begin each round
-  with one fresh target probe using the current policy. Use its feedback to change the source
-  physics. Source rollouts are unlimited. Train on a candidate successfully observed with the
-  current policy in a source-only rollout after that round's probe.
+  with one fresh target probe using the current policy. Use its public feedback to design
+  `session.source_candidates_per_round` distinct source physics candidates from the same
+  baseline. Use the initial source in the first round and the previous round's selected source thereafter.
+- Register each candidate once with `propose`. Use the current policy to complete at least one
+  source-only rollout per registered candidate. Each candidate's physics stays fixed across
+  unlimited rollouts by ID. Compare the observed behaviors with the target probe, record why
+  the selected candidate comes closest, and continue training once on that candidate.
 - Validate each newly trained policy in the fixed target environment. The task adapter runs
   the batch and determines episode success. Submit the final policy and its source candidate
   when the last validation completes and the session reaches `ready_to_finish`.

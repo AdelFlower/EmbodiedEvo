@@ -1,6 +1,6 @@
 # 实验工具、源物理与训练接口
 
-通过 `python scripts/env.py` 查询状态、运行单回合回放（rollout）、续训、部署验收和提交结果。
+通过 `python scripts/env.py` 查询状态、登记源物理方案、运行单回合回放（rollout）、续训、部署验收和提交结果。
 宿主负责策略加载、仿真、训练和反馈发布。
 所有命令示例均在工作区根目录执行。
 
@@ -49,8 +49,9 @@ python scripts/env.py status
 | `closed`、`reason` | 会话是否已关闭及当前状态原因 |
 | `round_number`、`round_stage` | 从 1 开始的轮次及当前阶段，下一步操作见下表 |
 | `target_probe_count`、`target_probes_used`、`target_probes_remaining` | 规定的总探测次数、已启动的目标探测次数和剩余次数 |
+| `source_candidates_per_round` | 每轮必须登记并比较的不同源物理方案数 |
 | `validations_started` | 已启动的目标验收批次数，包括启动后失败的批次 |
-| `rounds` | 按轮记录探测、选定源候选的回放、续训和验收的请求编号，以及关联的候选、策略和已发布的验收汇总 |
+| `rounds` | 各轮的基线、探测请求、候选及其回放、训练选定的编号和理由、新策略和验收结果 |
 | `latest_policy_id` | 最新成功登记的策略编号，初始为 `default`（P0） |
 | `latest_policy_candidate` | 训练出最新策略的源物理候选编号，首轮策略成功登记前为 `null` |
 | `training_rounds_completed` | 已成功训练并登记策略的轮数，不含 P0 |
@@ -67,19 +68,35 @@ python scripts/env.py status
 | --- | --- |
 | `awaiting_probe` | 用当前策略在目标环境做本轮探测，可在同一请求中加入源侧回放 |
 | `probing` | 目标探测进程已启动，等待本次请求完成 |
-| `awaiting_train` | 根据本轮探测修改源物理，单独回放源环境，选定候选后续训 |
+| `awaiting_train` | 登记各套方案，逐套按编号回放，比较完所有候选后选择一套续训 |
 | `awaiting_validation` | 用 `validate` 验收本轮新登记的策略 |
 | `ready_to_finish` | 最后一轮验收已完成，用 `finish` 提交 |
 | `incomplete` | 已启动的目标探测失败，会话关闭，查看该请求记录及终止原因 |
 
 会话开放期间，单独的源侧回放次数不限，也不会推进阶段。
 
-## rollout：使用指定策略观察表现
+## 用 propose 登记一套源物理方案
 
-使用最新策略运行源环境：
+在 `awaiting_train` 阶段，从同一本轮基线准备每套方案。完成一套改动后，在准备下一套前运行：
 
 ```bash
-python scripts/env.py rollout --environments source
+python scripts/env.py propose --description "将物体质量设置为本轮基线的两倍"
+```
+
+宿主保存当前 `source/` 的完整副本（快照），在成功响应的顶层返回 `candidate_id`。保存这个编号及对应的源码副本，
+供后续回放、选择和准备下一轮基线使用。登记会生成请求编号，但不会启动仿真或占用目标探测次数。
+同一轮重复登记文件路径和内容完全相同的源码时，宿主返回已有编号。名额用完后提交新方案会返回 `candidate_limit_reached`。
+
+通过 `status` 的 `rounds` 查看本轮记录。`base_candidate_id` 是上一轮选中的源候选，首轮为 `null`。
+`candidates` 按候选编号列出 `description`、首次登记的 `proposal_request_id`、历次 `rollout_request_ids`。
+每个候选的 `source_request_id` 初始为 `null`，获得有效比较记录后指向最近一次使用本轮策略正常完成的源侧回放。
+
+## rollout：使用指定策略观察表现
+
+在 `awaiting_train` 用当前策略观察已登记的方案。将示例编号替换为 `propose` 返回的编号。
+
+```bash
+python scripts/env.py rollout --environments source --candidate-id c000002
 ```
 
 在 `awaiting_probe` 运行固定目标环境，每轮一次：
@@ -95,6 +112,7 @@ python scripts/env.py rollout --environments source target --policy-id default -
 ```
 
 - `--environments` 必填，可指定 source、target 或两侧，每侧最多出现一次。
+- `--candidate-id` 仅在 `awaiting_train` 的源侧单独回放中使用，此时必填。其他阶段省略。
 - `--policy-id` 默认为 `latest`，使用最新成功登记的策略；还未生成新策略时使用 P0。
   `default` 始终表示 P0；也可指定训练返回的策略编号，例如 `p000001`。
   参数接受策略标识，不接受模型文件路径。
@@ -106,10 +124,9 @@ python scripts/env.py rollout --environments source target --policy-id default -
 源侧可以用历史策略做对照。包含目标侧的请求须使用 `latest` 或当前策略的确切编号。
 
 `--policy-id` 指定本次回放使用的策略。任务适配器负责加载该策略所需的权重和配置。
-两侧都从固定 P0 的 `env.yaml` 恢复基础环境。源侧应用请求时工作区 `source/` 的
-物理实现，目标侧应用宿主固定的目标物理。训练奖励和课程由 `training/` 在训练时配置。
-例如，A 训出 P1 后，当前 `source/` 仍是 A，就可以在 A 上观察 P1。把 `source/` 改成 B
-后，同一个源侧 rollout 命令观察的是 P1 在 B 上的表现。
+两侧都从固定 P0 的 `env.yaml` 恢复基础环境。按编号回放源侧时，每次加载该编号的固定快照。
+工作区里即使已经在编辑方案 B，指定 A 仍会运行 A。省略编号的源侧基线回放使用请求时的工作区源码。
+目标侧应用宿主固定的目标物理。训练奖励和课程由 `training/` 在训练时配置。
 
 两侧按指定顺序执行，各运行一个完整回合，使用所选的同一 policy 和回合描述。
 同一次请求的两侧共用一个种子。`episode_id` 选择预设回合配置，`seed` 控制
@@ -117,10 +134,10 @@ python scripts/env.py rollout --environments source target --policy-id default -
 种子不改变固定目标的物理参数，也不扩大任务规定的随机采样范围。
 
 需要复查已有条件时，使用之前响应中的种子。例如，首轮 P0 目标探测的 `seed` 为
-`123`，修改源代码后可运行：
+`123`，登记候选 `c000002` 后可运行：
 
 ```bash
-python scripts/env.py rollout --environments source --policy-id default --episode-id 0 --seed 123
+python scripts/env.py rollout --environments source --candidate-id c000002 --policy-id default --episode-id 0 --seed 123
 ```
 
 这里的 policy 和回合编号也应与已有目标反馈一致。分开请求源、目标时，若两次
@@ -128,9 +145,9 @@ python scripts/env.py rollout --environments source --policy-id default --episod
 相同种子用于尽量复现采样条件，不保证不同物理实现产生相同轨迹，也不保证
 仿真逐步完全确定；仍应结合实际反馈比较。
 
-每次请求源侧 rollout 时，宿主保存当前整个 `source/` 并在这份副本上运行。
-双侧探测产生的源候选用于基线对照。可用于本轮训练的编号来自探测完成后，
-在 `awaiting_train` 用当前策略**单独成功运行**源侧回放的 `results.source.candidate_id`。
+用 `results.source.candidate_id` 和 `results.source.policy_id` 核对实际回放的版本。
+只有本轮已登记候选用本轮策略单独完成源侧回放，才满足该候选的训练前置条件。回合中的任务失败也可以是有效观察。
+双侧探测的源侧基线、历史策略回放和执行出错的回放均不计入这项条件。
 
 `reference/` 不随候选归档或复制到候选运行目录。目标单侧请求不保存源候选。
 一次只提交一个请求，等待返回后再修改 `source/` 或 `training/`，不在后台并发操作。
@@ -178,17 +195,15 @@ python scripts/env.py rollout --environments source --policy-id default --episod
 
 ## train：从最新 checkpoint 续训一轮
 
-修改源物理并用当前策略观察后，将此次 `results.source.candidate_id` 传给 `train`。
-例如，若这次返回的是 `c000002`，执行：
+当本轮 `candidates` 的条目数达到 `source_candidates_per_round`，且每项的 `source_request_id`
+都有值时，可以选择最接近本轮目标探测现象的一套续训。命令中的编号和理由应来自实际比较。
 
 ```bash
-python scripts/env.py train --candidate-id c000002
+python scripts/env.py train --candidate-id c000002 --reason "该方案在接触后的位移最接近本轮目标录像，其他方案的位移均偏大"
 ```
 
-每轮都必须提供 `--candidate-id`。若本轮比较了多个源版本，使用选定回放返回的
-源候选编号 `results.source.candidate_id`。上例的 `c000002` 应替换为实际返回值。
-
-可以同时指定并行环境数量，例如 `python scripts/env.py train --candidate-id c000002 --num-envs 4096`。
+每轮都必须提供本轮的 `--candidate-id` 和非空的 `--reason`。新策略登记后，
+在本轮 `rounds` 条目的 `candidate_id` 和 `selection_reason` 中查看最终选择及理由。
 
 - `--num-envs`：可选正整数；每次省略均使用默认值 4096，不继承上次命令的参数。
   手动指定时，并行环境数还需满足当前任务的训练要求，详见 `reference/README.md`。
@@ -262,7 +277,7 @@ def before_step(env, dt):
 
 `configure(env_cfg)` 在任务 adapter 准备好基础环境配置后、创建环境前调用。
 质量、摩擦等创建时参数在这里设置；具体对象和字段由任务的配置与场景实现
-决定。修改会在下一次源侧 rollout 创建环境时生效。训练加载传给 `train` 的候选编号对应的已归档代码。
+决定。候选回放和续训均加载指定编号归档时的代码。
 
 每次创建环境时，宿主从固定 P0 环境基准开始，调用一次物理 `configure`；不会
 把上一轮已保存的校准结果作为下一轮基准再叠加一次。训练时，训练配方的

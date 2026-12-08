@@ -9,7 +9,7 @@
 
 可以把本文件看成“配置检查站”：读取配置 → 补齐可选项 → 检查格式 →
 把框架需要的路径变成绝对路径。这里只检查配置，不启动容器或模拟器。
-每个任务都通过 session.target_probe_count 指定必须完成的探测轮数。
+每个任务在 session 中指定目标探测轮数和每轮需要比较的源候选数。
 """
 
 from __future__ import annotations
@@ -154,9 +154,10 @@ def load_config(path: str | Path) -> dict:
     if session["timeout_sec"] is not None:
         _positive(session["timeout_sec"], "session.timeout_sec")
 
-    count = session.get("target_probe_count")
-    if type(count) is not int or count <= 0:
-        raise ValueError("session.target_probe_count is required and must be a positive integer")
+    for name in ("target_probe_count", "source_candidates_per_round"):
+        count = session.get(name)
+        if type(count) is not int or count <= 0:
+            raise ValueError(f"session.{name} is required and must be a positive integer")
 
     # 实验设置直接内嵌在 task.toml，不再读取第二份配置文件。
     experiment = _object(cfg.get("experiment"), "experiment")

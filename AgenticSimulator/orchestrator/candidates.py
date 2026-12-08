@@ -18,11 +18,15 @@ root/c000001/source/ 保存代码，root/selected.json 记录最终选中的编�
 
 from __future__ import annotations
 
+from collections.abc import Collection, Iterator
+from contextlib import contextmanager
+import filecmp
 import json
 import os
 import re
 import shutil
 import stat
+import tempfile
 import time
 from pathlib import Path
 
@@ -31,6 +35,28 @@ from .files import write_json
 
 class CandidateNotFound(ValueError):
     """候选编号无效或候选不存在。"""
+
+
+class CandidateLimitReached(ValueError):
+    """本轮名额已满，提交的源码也与已登记候选不同。"""
+
+
+def _same_source(left: Path, right: Path) -> bool:
+    """逐项比较两个宿主私有副本的相对路径、类型和普通文件内容。"""
+    left_entries = {path.name: path for path in left.iterdir()}
+    right_entries = {path.name: path for path in right.iterdir()}
+    if left_entries.keys() != right_entries.keys():
+        return False
+    for name, entry in left_entries.items():
+        other = right_entries[name]
+        if entry.is_dir() != other.is_dir():
+            return False
+        if entry.is_dir():
+            if not _same_source(entry, other):
+                return False
+        elif not filecmp.cmp(entry, other, shallow=False):
+            return False
+    return True
 
 
 def _copy_directory(source_fd: int, destination: Path) -> None:
@@ -149,16 +175,7 @@ class CandidateStore:
 
         return self.root / candidate_id
 
-    def capture(
-        self,
-        source_dir: str | Path,
-        *,
-        request_id: str,
-    ) -> dict:
-        """保存源实现，返回不含宿主路径的候选记录。"""
-        if not isinstance(request_id, str) or not request_id:
-            raise ValueError("request_id must be a nonempty string")
-
+    def _source_directory(self, source_dir: str | Path) -> Path:
         # absolute 保留路径中的链接供后续拒绝；resolve 则用于下面的重叠检查。
         source = Path(source_dir).expanduser().absolute()
 
@@ -170,7 +187,13 @@ class CandidateStore:
             or resolved.is_relative_to(self.root)
         ):
             raise ValueError("Source and candidate storage must not overlap")
+        return source
 
+    @contextmanager
+    def _new_archive(self, request_id: str) -> Iterator[tuple[dict, Path]]:
+        """分配永久编号，完整发布后标记 ready，中断时保留失败记录。"""
+        if not isinstance(request_id, str) or not request_id:
+            raise ValueError("request_id must be a nonempty string")
         candidate_id, directory = self._allocate()
         record_path = directory / "candidate.json"
 
@@ -185,7 +208,7 @@ class CandidateStore:
         write_json(record_path, record)
 
         try:
-            _copy_source(source, directory / "source")
+            yield record, directory / "source"
         except BaseException:
             # 保留部分文件和编号，不自动删除或重试。
             record["status"] = "capture_failed"
@@ -195,7 +218,31 @@ class CandidateStore:
         # 只有整个复制流程正常返回，才把候选标记为可用。
         record["status"] = "ready"
         write_json(record_path, record)
+
+    def capture(self, source_dir: str | Path, *, request_id: str) -> dict:
+        """保存源实现，返回不含宿主路径的候选记录。"""
+        source = self._source_directory(source_dir)
+        with self._new_archive(request_id) as (record, destination):
+            _copy_source(source, destination)
         return record
+
+    def capture_proposal(
+        self, source_dir: str | Path, *, request_id: str,
+        round_candidate_ids: Collection[str], limit: int,
+    ) -> str:
+        """对同一轮的快照去重，只有新的、尚有名额的方案才分配编号。"""
+        source = self._source_directory(source_dir)
+        with tempfile.TemporaryDirectory(dir=self.root) as staging:
+            snapshot = Path(staging) / "source"
+            _copy_source(source, snapshot)
+            for candidate_id in round_candidate_ids:
+                if _same_source(snapshot, self.source_path(candidate_id)):
+                    return candidate_id
+            if len(round_candidate_ids) >= limit:
+                raise CandidateLimitReached(f"All {limit} source candidates are already registered")
+            with self._new_archive(request_id) as (record, destination):
+                snapshot.rename(destination)
+            return record["candidate_id"]
 
     def get(self, candidate_id: str) -> dict:
         """查询候选记录，包括未完成或保存失败的记录。"""

@@ -1,8 +1,8 @@
 # 任务目标
 
 你的目标是提高策略在固定目标环境中的任务表现。从初始策略 P0（`default`）开始，
-比较源、目标环境中的行为，提出对物理差异的解释。每次根据假设修改源物理后，
-先用当前策略观察修改效果，再在该版本上从最新 checkpoint（保存的训练状态）续训一轮。
+每轮先探测当前策略在目标环境中的表现，再提出一组源物理调整方案。用同一策略逐套回放，
+选择最能重现本轮目标现象的一套，从最新 checkpoint（保存的训练状态）续训一次。
 每个新策略都在固定目标环境接受一批回合的部署验收。记录各版策略的成绩，完成宿主指定的全部轮次。
 
 物理差异可能来自参数取值、缺失的物理状态或缺失的作用机制。使用已有的
@@ -17,7 +17,9 @@ Isaac Sim / Isaac Lab 接口实现源物理改动。
 参考配置描述的是基准环境；当前候选会在环境创建前修改物理参数，并可在物理
 子步中施加额外作用，因此应结合候选代码和实际反馈判断当前源环境的行为。
 
-使用 `python scripts/env.py status` 读取总轮数 `target_probe_count` 和当前阶段 `round_stage`。
+使用 `python scripts/env.py status` 读取总轮数 `target_probe_count`、每轮方案数
+`source_candidates_per_round` 和当前阶段 `round_stage`。在 `scratch/` 保存完整初始
+`source/` 的副本，作为首轮所有方案共同的起点（基线）。
 首轮从 `awaiting_probe` 开始，用 P0 做一次单回合目标探测。要直接比较两侧，可把源侧基线放在同一次请求中。
 
 ```bash
@@ -44,18 +46,22 @@ python scripts/env.py rollout --environments source target --policy-id default
 
 1. **探测当前策略。** 每轮在 `awaiting_probe` 用当前策略做一次新的目标探测，例如
    `python scripts/env.py rollout --environments target`。首轮的双侧基线请求已经包含该轮探测。
-2. **提出假设并检查改动。** 在 `awaiting_train`，根据本轮探测说明观察到的差异、
-   怀疑的物理原因和预期效果，再修改 `source/`。用当前策略单独运行
-   `python scripts/env.py rollout --environments source`，可以多次比较不同改动。
-   默认的 `latest` 在第一轮指 P0，之后指最近成功登记的策略。记录实际表现是否符合假设，
-   从响应的 `results.source.candidate_id` 取出这次运行的源物理版本编号。
-3. **在刚观察的版本上显式续训一次。** 例如，上一步返回 `c000002` 时，运行
-   `python scripts/env.py train --candidate-id c000002`。每轮从最新 checkpoint
+2. **提出并登记方案。** 根据本轮探测，提出 `source_candidates_per_round` 套具体方案。
+   同一参数取不同值也可以构成不同方案。准备每套方案时，将 `source/` 恢复为完整的本轮基线，
+   实现这套调整一次，然后运行 `python scripts/env.py propose --description "该方案的具体改动"`。
+   从响应顶层读取 `candidate_id`，按此编号在 `scratch/` 保存这份源码，再准备下一套。
+3. **逐套比较。** 在 `awaiting_train` 用当前策略对每个编号至少单独完成一次源回放，例如
+   `python scripts/env.py rollout --environments source --candidate-id c000002`。按需重复回放同一编号，
+   其物理参数和机制固定。记录各方案重现了哪些目标现象、还存在哪些差异。
+4. **选一套续训。** 比较完所有方案后，将实际选中的编号和基于回放证据的理由一起提交，例如
+   `python scripts/env.py train --candidate-id c000002 --reason "该方案的接触后位移最接近本轮目标记录"`。
+   每轮从最新 checkpoint
    新增 1000 次迭代，每 100 次保存一次，默认使用 4096 个并行环境。可以沿用 `training/`
    中的配方，也可在反馈支持时调整训练奖励、课程或训练代码，记录改动依据。
-4. **验收新策略。** 在 `awaiting_validation` 运行 `python scripts/env.py validate`，记录
+5. **验收新策略。** 在 `awaiting_validation` 运行 `python scripts/env.py validate`，记录
    `results.target` 中的策略编号和整批验收成绩。查询 `status` 确定下一步。
-   若回到 `awaiting_probe`，用刚验收的策略开始下一轮目标探测，取得本轮证据后再修改源物理。
+   若回到 `awaiting_probe`，从 `scratch/` 将上轮选中的源码完整恢复到 `source/`，作为新基线。
+   用刚验收的策略重新探测目标，取得新证据后再提出下一轮方案。
    若进入 `ready_to_finish`，提交最后一轮的策略和候选。
 
 在 `scratch/` 中记录每轮假设、候选编号、父策略和新策略编号、训练配方版本、请求编号、

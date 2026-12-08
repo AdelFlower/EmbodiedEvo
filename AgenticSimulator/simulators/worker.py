@@ -24,7 +24,8 @@ params/env.yaml，checkpoint 和 agent.yaml 则来自所选策略。源侧在固
 宿主创建进程成功后登记 on_start，再发送 start，创建进程失败不扣实验预算。
 JOB 只含本侧配置、adapter、回合描述、设备、output_dir 和 report_path。
 source 另外收到独立的 source_dir；train 还收到 training_dir、training、
-iterations 和 num_envs（默认 4096）。每次源 rollout 归档当前工作区的 source/。
+iterations 和 num_envs（默认 4096）。源 rollout 指定 candidate_id 时使用对应归档的独立运行副本，
+省略该字段时归档当前工作区的 source/ 并运行，可用于基线对照。
 每轮 train 使用请求指定的已归档物理候选，从最新策略续训。rollout 的 policy_id=latest 表示
 最新策略，default 仍表示原始 P0，新策略编号为 p000001、p000002 等。
 训练代码使用独立 CandidateStore 归档；training-state.json 保存候选、策略链
@@ -232,7 +233,7 @@ class ExperimentExecutor:
                     job["episode"] = episode
 
                 if side == "source":
-                    if op == "rollout":
+                    if op == "rollout" and "candidate_id" not in request:
                         candidate = self.candidates.capture(
                             self.workspace / "source", request_id=request_id,
                         )
