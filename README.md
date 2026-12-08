@@ -1,132 +1,47 @@
-# EmbodiedEvo: Self-Evolving Coding Agent For Physical Intelligence
+# AgenticSimulator
 
-<p align="center">
-  <a href="https://arxiv.org/abs/2610.18867">
-    <img src="https://img.shields.io/badge/arXiv-2610.18867-B31B1B?style=flat-square" alt="arXiv: 2610.18867" />
-  </a>
-  <a href="https://lab.einsia.ai/embodiedevo/">
-    <img src="https://img.shields.io/badge/Project%20Page-Website-315F85?style=flat-square" alt="Project Page" />
-  </a>
-</p>
+AgenticSimulator 让编码 Agent 根据机器人在两个模拟环境里的表现校准源环境。Agent 先用同一策略在源环境和固定的目标环境各运行一个回合，对照反馈，修改源物理实现，然后在该版本上继续训练策略。它可以用目标环境公开的录像观察新策略的表现，再决定继续修改还是提交结果。
 
-<p align="center">
-  <img src="docs/images/embodiedevo-hero.png" alt="EmbodiedEvo overview: a coding agent observes physical feedback, revises and executes control code, and accumulates reusable Skills and Lessons that are frozen and transferred to a fresh agent in each new Test scene." width="100%" />
-</p>
+## 安装与资源准备
 
-**Observe, revise code, and act. Learn Skills and Lessons from physical feedback.**
+在 Linux 上从仓库根目录操作。使用已安装该任务所需 Isaac Sim、Isaac Lab 和 PyTorch 的 Python 环境，并确保宿主机可以使用 NVIDIA GPU 和 Docker。举方块任务还使用 RSL-RL，已有任务文档记录了 Isaac Sim 4.5 和 RSL-RL 2.3.1 的组合。[举方块环境说明](AgenticSimulator/tasks/lift_cube/IsaacLab-Arena/README.md)
 
-EmbodiedEvo connects a coding agent's workspace to a persistent RoboDojo simulation
-session. The agent inspects observations, edits Python control code, executes it,
-and uses the resulting physical feedback to guide its next revision. Its evolving
-knowledge lives in reusable code and written lessons in the workspace.
-
-1. **Observe, revise, execute.** Inspect camera observations and robot state,
-   update control code, and execute the revised segment in the same Python and
-   simulation session. New observations close the interaction loop.
-2. **Build Skills and Lessons in Playground.** Turn interaction experience into
-   reusable helpers in `skills/` and practical guidance in `lessons/`, such as
-   grasping from above, verifying a grasp, or carrying an object in small steps.
-   Playground permits same-scene resets while the agent refines this knowledge.
-3. **Freeze and reuse in Test.** Freeze only `skills/` and `lessons/` before
-   selecting Test scenes. Each scene starts with a fresh agent, workspace, and
-   simulator. The transferred knowledge is read-only; the agent can observe and
-   revise code within the scene, but cannot reset or learn across Test scenes.
-
-## Setup
-
-Use a Linux host and Python 3.11 or newer for the orchestration environment:
+在所选环境中以可编辑模式安装调度器，启动器会直接读取本仓库中的任务和工作区模板。单独构建编码 Agent 的容器镜像。两个任务都使用下列镜像标签。
 
 ```bash
-python3 -m venv .venv
-.venv/bin/python -m pip install -r requirements-host.txt -e '.[dev]'
-.venv/bin/python -m unittest discover -s tests -v
-```
-
-Build the thin coding-agent image directly from the included Dockerfile:
-
-```bash
+python -m pip install -e .
 docker build -t embodiedevo-agent:latest docker/agent
 ```
 
-The Dockerfile installs pinned Codex CLI 0.159.2 and basic Python/image tools;
-no host Codex installation or API key is needed for the build. Its context
-contains no credentials, task files or simulator assets. Build
-the image on each Docker host that will run agents; the simulator is provisioned
-separately. See [the complete image build procedure](docs/INSTALL.md#thin-agent-container).
+运行前准备好所选任务的场景资产、初始策略权重和配套的 `policy/params/` 参数。下表路径相对于仓库根目录。凭据存放在仓库外，启动器通过 `AGENTICSIMULATOR_CODEX_HOME` 选择 Codex 配置目录。[Codex 配置步骤](docs/CODEX_API.md)
 
-Run commands from this repository root. The editable installation keeps task
-templates and recipes available at their source paths. The project is currently
-distributed as a source checkout, not a standalone wheel with simulator assets.
+| 任务 | 场景资产目录 | 初始策略文件 |
+| --- | --- | --- |
+| 举方块 | `AgenticSimulator/assets/` | `AgenticSimulator/tasks/lift_cube/policy/model.pt` |
+| 击球穿孔 | `AgenticSimulator/tasks/strike_ball/assets/` | `AgenticSimulator/tasks/strike_ball/policy/network.pt` |
 
-Real episodes require a separately provisioned RoboDojo/Isaac Sim environment,
-assets, an available NVIDIA GPU, Docker, and configured model credentials.
-Follow [installation](docs/INSTALL.md), including
-[Codex API configuration](docs/CODEX_API.md), before starting an experiment.
+## 启动一次校准会话
 
-## Playground and Test
+选择一个任务，在仓库根目录运行对应命令。每次指定一个新目录，目录名以年月日时分（`YYYYMMDDHHMM`）开头。调度器在该目录保存任务配置、Agent 工作区、日志和实验结果。
 
-After setup, choose a native task with `--env-task`. The model and reasoning
-effort are explicit in `tasks/RoboDojo/task.toml`; configure them before a new run.
+**举方块**
 
 ```bash
-RUN_DIR="runs/$(date +%Y%m%d%H%M)_stack_bowls"
-.venv/bin/embodiedevo explore --task RoboDojo --env-task stack_bowls \
-  --run-dir "$RUN_DIR" --gpu 0
-.venv/bin/embodiedevo test --task RoboDojo --env-task stack_bowls \
-  --run-dir "$RUN_DIR" --gpu 0
+agenticsimulator --config AgenticSimulator/tasks/lift_cube/task.toml \
+  --run-dir "AgenticSimulator/runs/$(date +%Y%m%d%H%M)_lift_cube"
 ```
 
-`embodiedevo run` performs both stages. Test-only baseline:
+**击球穿孔**
 
 ```bash
-.venv/bin/embodiedevo test --task tasks_baseline/RoboDojo --env-task stack_bowls \
-  --run-dir "runs/$(date +%Y%m%d%H%M)_stack_bowls_baseline" --gpu 0
+agenticsimulator --config AgenticSimulator/tasks/strike_ball/task.toml \
+  --run-dir "AgenticSimulator/runs/$(date +%Y%m%d%H%M)_strike_ball"
 ```
 
-The baseline starts with its own instruction and no transferred Skills/Lessons.
-Public task recipes are enabled by default for both configurations, matching the
-source snapshot. Set `EMBODIEDEVO_USE_RECIPE=0` before preparing a new run to omit
-that supplied knowledge. The choice and recipe source are recorded per run.
-See [the protocol](docs/PROTOCOL.md) and [running and evaluation](docs/RUNNING.md).
+也可以用 `python -m AgenticSimulator.orchestrator` 加上相同参数启动。每个任务的 `task.toml` 指定模型、GPU、实验次数预算和目标环境允许公开的反馈。默认使用启动命令所用的 Python 运行仿真。如果调度器与仿真器分别安装在两个环境中，可以在任务现有的 `[experiment]` 表中用 `python` 指定仿真解释器路径。
 
-## Source map
+## 查看实验记录
 
-| Path | Role |
-| --- | --- |
-| `orchestrator/` | Task configuration, isolated agents, sessions, freeze and Test lifecycle |
-| `environments/`, `simulators/` | Python execution, four primitives and RoboDojo adaptation |
-| `integrations/robodojo_policy/` | XPolicyLab policy and native evaluation transport |
-| `tasks/RoboDojo/` | Playground/Test templates, primitive manual and public recipes |
-| `tasks_baseline/RoboDojo/` | Fresh Test-only baseline |
-| `docker/agent/`, `scripts/` | Thin agent image, provisioning and diagnostics |
-| `tests/` | CPU tests; optional transport tests require a provisioned XPolicyLab |
+运行目录中的 `runtime-result.json` 记录会话结束原因、进程退出状态和清理情况。要判断策略在任务中的表现，查看工作区中的实验反馈和录像。目标环境的物理实现保存在宿主机上，Agent 只接收任务配置公开的字段和文件。[工作区操作手册](AgenticSimulator/Workspace/tools.md)
 
-Cluster campaigns, private deployment profiles, historical recovery tools,
-dashboards and result archives are outside this source distribution.
-[Source provenance](docs/SOURCE.md) describes the export and its validation limits.
-
-## License and third-party material
-
-A project-wide license has not yet been selected. This is a local release
-preparation, not yet a licensed public release. The included RoboProbe task
-recipes retain their Apache-2.0 license and source attribution; see
-[third-party notices](THIRD_PARTY_NOTICES.md).
-
-## Citation
-
-If you use EmbodiedEvo in your research, please cite our
-[paper](https://arxiv.org/abs/2610.18867).
-
-```bibtex
-@misc{li2026embodiedevoselfimprovingcodingagents,
-  title         = {EmbodiedEvo: Self-improving Coding Agents for Physical Intelligence},
-  author        = {Wenyi Li and Yizhe Chi and Youjie Zheng and Chunyu Liu and
-                   Xiaoqiu Wang and Mingju Gao and Zheng Jiang and Deyao Hong and
-                   Calvin Xiao and Kaisen Yang and Qinhuai Na},
-  year          = {2026},
-  eprint        = {2610.18867},
-  archivePrefix = {arXiv},
-  primaryClass  = {cs.RO},
-  url           = {https://arxiv.org/abs/2610.18867}
-}
-```
+第三方材料及其来源见[第三方说明](THIRD_PARTY_NOTICES.md)。
