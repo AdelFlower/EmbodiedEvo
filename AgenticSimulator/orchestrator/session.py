@@ -13,15 +13,15 @@ Session.handle() 校验并分发 → executor.execute() 执行具体实验。
 转交这些结果，不解释具体实验的传感器字段，也不再次过滤结果内容。
 
 一次请求可以涉及 source、target 两侧，因此“请求次数”和“实验次数”
-分别记录。请求被接收时分配编号，每侧实际开始时才扣减该侧实验预算。
+分别记录。请求被接收时分配编号，每侧进程启动时计数。目标探测在启动时占用一次配额。
 train 只涉及 source，每次固定续训 1000 iterations，默认使用 4096 个并行环境。
-rollout 使用配置中的请求时限；train 不设请求时限，等待训练完成或报错返回。
-训练本身不追加评价 rollout；后续实验或 finish 由 Agent 决定。
+rollout 使用配置中的请求时限；train 和整批 validate 等待完成或报错返回。
+会话执行 target_probe_count 轮，每轮依次接受目标探测、源侧续训和新策略验收。
 
 阅读时可以先记住几个词：
 - source 是 Agent 可修改的源仿真器，target 是用于对照的目标环境。
 - rollout 是按指定 policy（控制策略）运行实验。
-- train 使用本轮指定的源候选，从最新策略续训。省略候选编号时沿用最近成功登记策略的候选。
+- train 从最新策略续训，候选编号取自本轮目标探测之后用该策略完成的源回放。
 - executor 是实际运行实验的对象，本文件通过约定的接口调用它。
 - 回调是“传给另一段代码、由它在约定时机调用的函数”，例如 on_start。
 - “落盘”就是把当前信息写进文件，避免信息只留在进程内存里。
@@ -31,6 +31,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+from copy import deepcopy
 import json
 import math
 import os
@@ -69,12 +70,13 @@ class ExperimentExecutor(Protocol):
 
     execute() 的约定：
 
-    1. 根据 request 执行 rollout 或一次 train，不自动追加下一轮训练。
+    1. 根据 request 执行 rollout、train 或 validate。validate 在固定目标环境验收
+       指定策略；整批完成并成功发布后，target 返回 policy_id 和公开的汇总字段。
     2. 源快照、policy 选择、任务接入和证据导出由执行层负责。
     3. 每侧实验实际开始前，调用一次 on_start(environment)。
        该回调在宿主调度线程中调用。
     4. timeout_sec 为秒数时覆盖整次请求，包括两侧实验及必要的准备工作；
-       None 表示不设请求时限。rollout 使用配置值，train 使用 None。
+       None 表示不设请求时限。rollout 使用配置值，train 和 validate 使用 None。
     5. 返回或抛出异常前，结束本次请求的 worker，并保存已有证据。
     6. 源侧代码报错、目标 rollout 失败等预期的实验失败应返回结构化结果，
        保留另一侧已有结果及失败证据。源侧可返回完整代码执行诊断，目标侧
@@ -165,17 +167,15 @@ class Session:
         ):
             raise ValueError("execution_timeout_sec must be finite and positive")
 
-        # 两侧分别计费；缺省值和显式 null 都表示该侧没有实验次数上限。
-        self.limits = {
-            "source": settings.get("source_budget"),
-            "target": settings.get("target_budget"),
-        }
-        for limit in self.limits.values():
-            # 使用 type(...) is int，避免将 Python 的 bool 当作整数预算。
-            if limit is not None and (type(limit) is not int or limit < 0):
-                raise ValueError("Experiment budgets must be nonnegative or null")
-
         self.used = {"source": 0, "target": 0}
+        self.target_probe_count = settings["target_probe_count"]
+        self.round_stage = "awaiting_probe"
+        self.rounds = []
+        # 仅保存本轮探测后、当前策略成功观察过的候选与请求编号。
+        self.round_candidates = {}
+        self.validations_started = 0
+        feedback = cfg.get("experiment", {}).get("target_feedback", {})
+        self.validation_fields = feedback.get("validation", {}).get("fields", [])
         # request_index 统计已登记的执行请求，status/finish 不占用编号。
         self.request_index = 0
         # latest 保留最近一次请求；active 仅在该请求尚未正常返回时有值。
@@ -194,34 +194,27 @@ class Session:
 
     def status(self) -> dict:
         """返回可序列化的状态快照，不执行实验，也不消耗预算。"""
-        # None 继续表示不设上限，不转换成一个虚构的剩余次数。
-        remaining = {
-            side: (
-                None
-                if self.limits[side] is None
-                else self.limits[side] - self.used[side]
-            )
-            for side in self.used
-        }
+        probes_used = len(self.rounds)
         training = self.executor.training_state
-
         return {
             "ok": True,
             "protocol": SESSION_PROTOCOL,
             "closed": self.closed,
             "reason": self.reason,
-            # phase 和 calibrated_candidate 供已有客户端读取。
-            "phase": "training" if training["candidate_id"] is not None else "calibration",
-            "calibrated_candidate": training["candidate_id"],
+            "round_stage": self.round_stage,
+            "round_number": probes_used + 1 if self.round_stage == "awaiting_probe" else probes_used,
+            "target_probe_count": self.target_probe_count,
+            "target_probes_used": probes_used,
+            "target_probes_remaining": self.target_probe_count - probes_used,
+            "validations_started": self.validations_started,
+            "rounds": deepcopy(self.rounds),
             "latest_policy_id": training["latest_policy_id"],
             "latest_policy_candidate": training["candidate_id"],
             "training_rounds_completed": len(training["policies"]),
             "training_iterations_per_request": TRAINING_ITERATIONS,
             "training_num_envs_default": DEFAULT_TRAINING_NUM_ENVS,
             "requests_used": self.request_index,
-            # 复制计数表，避免调用者通过返回值修改内部预算状态。
             "experiments_used": dict(self.used),
-            "experiments_remaining": remaining,
             "latest_request": self.latest_request,
             "active_request": self.active_request,
             "final_candidate": self.final_candidate,
@@ -263,10 +256,17 @@ class Session:
         if op == "train":
             return self.handle_train(request)
 
+        if op == "validate":
+            return self.handle_validate(request)
+
         if op == "finish":
             return self.finish(request.get("candidate_id"))
 
         raise RequestError("Unknown session operation")
+
+    def require_round_stage(self, stage: str) -> None:
+        if self.round_stage != stage:
+            raise RequestError(f"This operation requires {stage}; current stage: {self.round_stage}")
 
     def handle_rollout(self, request: dict) -> dict:
         """整理通用请求，不实现 rollout 循环。"""
@@ -288,6 +288,13 @@ class Session:
         if not isinstance(policy_id, str) or not policy_id:
             raise RequestError("policy_id must be a nonempty string")
 
+        if "target" in environments:
+            self.require_round_stage("awaiting_probe")
+            latest = self.executor.training_state["latest_policy_id"]
+            if policy_id not in ("latest", latest):
+                raise RequestError(f"Target probe must use the current policy {latest}")
+            policy_id = latest
+
         # 每次请求只确定一次种子，交给执行器用于源、目标两侧。
         # 不使用负数，避免模拟器将其解释为再次随机生成种子。
         if "seed" in request:
@@ -299,7 +306,7 @@ class Session:
 
         # 重新构造 payload，只将本操作约定的字段传给执行器。
         # 例如 environments=["source", "target"] 表示一个请求分别跑两侧，
-        # 请求编号只增加一次，两侧开始时各扣一次对应预算。
+        # 请求编号只增加一次，两侧进程分别计数。
         payload = {
             "op": "rollout",
             "environments": list(environments),
@@ -311,13 +318,13 @@ class Session:
         return self._execute(payload, environments)
 
     def handle_train(self, request: dict) -> dict:
-        """准备一轮固定训练量的续训请求，只消耗一次源侧实验预算。"""
-        latest_policy_candidate = self.executor.training_state["candidate_id"]
-        candidate_id = request.get("candidate_id", latest_policy_candidate)
-        if candidate_id is None:
-            raise RequestError("The first train request requires candidate_id")
-        if not isinstance(candidate_id, str) or not candidate_id:
-            raise RequestError("candidate_id must be a nonempty string")
+        """在本轮选定的源候选上从最新策略续训。"""
+        self.require_round_stage("awaiting_train")
+        candidate_id = request.get("candidate_id")
+        if not isinstance(candidate_id, str) or candidate_id not in self.round_candidates:
+            raise RequestError(
+                "Choose a candidate observed with the current policy after this round's probe"
+            )
 
         num_envs = request.get("num_envs", DEFAULT_TRAINING_NUM_ENVS)
         if type(num_envs) is not int or num_envs < 1:
@@ -334,16 +341,78 @@ class Session:
         }
         return self._execute(payload, ["source"])
 
-    def _execute(self, request: dict, environments: list[str]) -> dict:
-        """共用的请求登记、预算和结果记录逻辑。"""
-        # 先检查所有涉及的环境；任一侧预算耗尽就整体拒绝，尚不分配编号。
-        for side in environments:
-            limit = self.limits[side]
-            if limit is not None and self.used[side] >= limit:
-                raise RequestError(f"{side} experiment budget exhausted")
+    def handle_validate(self, request: dict) -> dict:
+        self.require_round_stage("awaiting_validation")
+        if set(request) != {"op"}:
+            raise RequestError("validate takes no arguments")
+        return self._execute({
+            "op": "validate",
+            "environments": ["target"],
+            "policy_id": self.rounds[-1]["policy_id"],
+            "episode_id": 0,
+            "seed": secrets.randbelow(2**31),
+        }, ["target"])
 
+    def _update_round(self, request: dict, response: dict, started: set) -> None:
+        """按每侧的真实执行结果推进轮次。执行器已过滤返回给 Agent 的反馈。"""
+        op = request["op"]
+        results = response.get("results", {})
+        request_id = response["request_id"]
+        if op == "rollout" and "target" in request["environments"]:
+            if "target" in started:
+                target = results.get("target", {})
+                if target.get("ok") and target.get("policy_id") == request["policy_id"]:
+                    self.round_stage = "awaiting_train"
+                else:
+                    # 已启动的失败探测也占一个名额，剩余名额不足以完成所有轮次。
+                    self.round_stage = "incomplete"
+                    self.closed = True
+                    self.reason = "target_probe_failed"
+                    response.update(ok=False, closed=True, reason=self.reason)
+            # 双侧请求里的源候选用于基线对照。
+            return
+        if op == "rollout" and self.round_stage == "awaiting_train":
+            source = results.get("source", {})
+            if (
+                "source" in started and source.get("ok") and source.get("candidate_id")
+                and source.get("policy_id") == self.rounds[-1]["probe_policy_id"]
+            ):
+                self.round_candidates[source["candidate_id"]] = request_id
+        elif op == "train":
+            training = self.executor.training_state
+            policy_id = training["latest_policy_id"]
+            policy = training["policies"].get(policy_id, {})
+            # 登记发生在训练反馈发布前，即使后续发布失败，也要验收已登记的策略。
+            if policy.get("request_id") == request_id:
+                candidate = policy["candidate_id"]
+                self.rounds[-1].update(
+                    source_request_id=self.round_candidates[candidate],
+                    candidate_id=candidate, train_request_id=request_id, policy_id=policy_id,
+                )
+                self.round_candidates.clear()
+                self.round_stage = "awaiting_validation"
+        elif op == "validate" and response.get("ok"):
+            target = results["target"]
+            if (
+                "target" not in started or not target.get("ok")
+                or target.get("policy_id") != request["policy_id"]
+                or any(key not in target for key in self.validation_fields)
+            ):
+                response.update(ok=False, error="invalid_validation_result")
+                return
+            self.rounds[-1].update(
+                validation_request_id=request_id,
+                validation={key: target[key] for key in self.validation_fields},
+            )
+            if len(self.rounds) == self.target_probe_count:
+                self.round_stage = "ready_to_finish"
+            else:
+                self.round_stage = "awaiting_probe"
+
+    def _execute(self, request: dict, environments: list[str]) -> dict:
+        """登记请求，执行实验并保存结果。"""
         # 训练按固定迭代数完成，不按墙钟时间截断；runner 与执行器接收同一约定。
-        timeout_sec = None if request["op"] == "train" else self.execution_timeout
+        timeout_sec = self.execution_timeout if request["op"] == "rollout" else None
 
         # 编号至少六位，方便目录排序；一次双侧实验仍然只使用一个编号。
         self.request_index += 1
@@ -359,12 +428,14 @@ class Session:
         self.latest_request = request_id
         self.active_request = request_id
         self.reason = "executing"
-        # rollout 有采样种子；train 记录本轮训练量与环境数量，不虚构 rollout 种子。
+        # 公开探测种子；验收种子只写入宿主私有请求记录。
         request_details = {
             key: request[key]
-            for key in ("op", "seed", "candidate_id", "iterations", "num_envs")
+            for key in ("op", "candidate_id", "iterations", "num_envs")
             if key in request
         }
+        if request["op"] == "rollout":
+            request_details["seed"] = request["seed"]
 
         # 先保存受理凭据和 running 占位结果，再启动执行器。
         # 若进程中断，磁盘上仍能区分“已受理”与“已正常返回”。
@@ -399,10 +470,18 @@ class Session:
             if environment not in environments or environment in started:
                 raise RuntimeError("Invalid experiment start notification")
 
-            # 仅在实际启动时计费：受理请求本身不扣实验预算。
-            # 启动后的失败同样保留计数，本层不会退还预算或自动重试。
+            # 每侧进程启动时记录一次，后续失败也保留计数。
             started.add(environment)
             self.used[environment] += 1
+            if environment == "target":
+                if request["op"] == "validate":
+                    self.validations_started += 1
+                else:
+                    self.rounds.append({
+                        "probe_request_id": request_id,
+                        "probe_policy_id": request["policy_id"],
+                    })
+                    self.round_stage = "probing"
 
             append_jsonl(
                 self.run / "requests.jsonl",
@@ -488,6 +567,7 @@ class Session:
 
         # 普通成功和已捕获的执行异常都形成最终响应，并覆盖 running 占位。
         # 私有 traceback 不包含在这份公开响应中。
+        self._update_round(request, response, started)
         write_json(public_dir / "result.json", response)
         write_json(private_dir / "result.json", response)
 
@@ -504,7 +584,8 @@ class Session:
 
         # 本次请求已返回不代表整个会话结束，Agent 仍可继续提交或 finish。
         self.active_request = None
-        self.reason = "active"
+        if not self.closed:
+            self.reason = "active"
         self.save()
 
         # execute() 必须保证 worker 已结束、已有证据已保存。
@@ -513,28 +594,17 @@ class Session:
         return response
 
     def finish(self, candidate_id: str | None) -> dict:
-        """已有续训策略时，提交最新策略及训练该策略的源候选。"""
-        training = self.executor.training_state
-        latest_policy_candidate = training["candidate_id"]
-        if candidate_id is None:
-            candidate_id = latest_policy_candidate
+        """提交最后一轮验收的策略及其训练候选。"""
+        self.require_round_stage("ready_to_finish")
+        final_round = self.rounds[-1]
+        candidate = final_round["candidate_id"]
+        if candidate_id is not None and candidate_id != candidate:
+            raise RequestError(f"Policy {final_round['policy_id']} was trained with candidate {candidate}")
+        if not self.executor.select_candidate(candidate):
+            raise RequestError("Unknown source candidate")
 
-        # 先交给执行器确认并记录候选；选择失败时不关闭当前会话。
-        if candidate_id is not None:
-            if not isinstance(candidate_id, str) or not candidate_id:
-                raise RequestError("candidate_id must be a nonempty string")
-            if latest_policy_candidate is not None and candidate_id != latest_policy_candidate:
-                raise RequestError(
-                    f"Policy {training['latest_policy_id']} was trained with candidate "
-                    f"{latest_policy_candidate}. Use that candidate to finish."
-                )
-
-            if not self.executor.select_candidate(candidate_id):
-                raise RequestError("Unknown source candidate")
-
-        # 允许没有最终候选时结束，例如全部实验均失败。
-        self.final_candidate = candidate_id
-        self.final_policy_id = training["latest_policy_id"] if candidate_id is not None else None
+        self.final_candidate = candidate
+        self.final_policy_id = final_round["policy_id"]
         self.closed = True
         self.reason = "agent_finished"
         self.save()
@@ -656,6 +726,9 @@ def serve(
 
         if session is not None:
             session.save()
+
+    if session is not None and session.reason == "target_probe_failed":
+        return 1
 
     # 结束响应已尝试发送，状态已保存，所属 worker 已清理。
     if (

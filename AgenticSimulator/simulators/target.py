@@ -3,7 +3,7 @@
 用法：python -m AgenticSimulator.simulators.target --run-dir RUN --job JOB
 RUN 是 worker 已创建的运行目录，名称以 YYYYMMDDHHMM 开头。
 JOB 的路径均由宿主解析；本进程等待 stdin 中的 start 后才启动 Isaac Sim。
-任务和物理模块在应用启动后导入，不加载源候选，也不接受 source_probe。
+任务和物理模块在应用启动后导入。rollout 执行单回合探测，validate 执行整批部署验收。
 
 完整轨迹、视频及报告留在宿主私有目录；worker 负责筛选公开反馈。
 output_dir 由 adapter 创建，本入口不预先创建，也不覆盖已有实验输出。
@@ -47,7 +47,7 @@ def load_physics(path: str | None):
 
 
 def run_job(job: dict) -> dict:
-    """执行一个目标回合；保存原始异常，清理失败也使报告 ok=false。"""
+    """执行一次目标探测或整批部署验收；保存执行和清理失败的诊断。"""
     launcher = None
     adapter = None
     report = {"ok": False, "result": {}}
@@ -83,7 +83,11 @@ def run_job(job: dict) -> dict:
         physics = load_physics(job["physics"])
         adapter = Adapter(config)
         adapter.open(physics)
-        report["result"] = adapter.rollout(job["episode"], Path(job["output_dir"]))
+        output_dir = Path(job["output_dir"])
+        if job["op"] == "validate":
+            report["result"] = adapter.validate_deployment(job["episode"], output_dir)
+        else:
+            report["result"] = adapter.rollout(job["episode"], output_dir)
         report["ok"] = True
     except BaseException as exc:
         # 包括中断和任务代码提前退出；不把它们当作正常完成，也不自动重跑。
@@ -131,9 +135,9 @@ def main(argv: list[str] | None = None) -> int:
 
     signal.signal(signal.SIGTERM, interrupt)
     try:
-        if job["environment"] != "target" or job["op"] != "rollout":
-            raise ValueError("Target entry accepts only target rollout jobs")
-        # worker 在进程启动成功、预算登记完成后发送 start；EOF 不启动实验。
+        if job["environment"] != "target" or job["op"] not in ("rollout", "validate"):
+            raise ValueError("Target entry accepts target rollout and validate jobs")
+        # worker 在进程启动成功、登记本次执行后发送 start；EOF 不启动实验。
         if sys.stdin.readline().strip() != "start":
             raise RuntimeError("Target job cancelled before receiving start")
         report = run_job(job)

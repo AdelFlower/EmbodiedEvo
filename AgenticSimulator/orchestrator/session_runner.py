@@ -104,14 +104,14 @@ def agent_command(
             "Read instruction.md and tools.md. "
             "Source-environment reference files are read-only in reference/; "
             "edit source/ to change physics. "
-            "Start with P0 (default). Choose source, target, or both for exploratory rollouts. "
-            "Use the observed differences to propose a change to the source physics. "
-            "After applying each change, run the current policy in the modified source environment. "
-            "Use the candidate_id from that rollout to explicitly request one round of training "
-            "from the latest checkpoint with python scripts/env.py train --candidate-id <candidate_id>. "
-            "Then evaluate the new policy with rollouts. Focus on target performance and use "
-            "source rollouts when useful. If the policy meets the goal, finish the session. "
-            "Otherwise, use the feedback to propose the next source change and repeat. "
+            "Run python scripts/env.py status to read round_stage and target_probe_count. "
+            "In awaiting_probe, run one target rollout with the current policy. Use its public "
+            "feedback to propose source physics changes. Source rollouts are unlimited. "
+            "In awaiting_train, observe the changed source with the current policy and run "
+            "python scripts/env.py train --candidate-id <candidate_id> with a candidate from "
+            "a successful source rollout after this round's probe. In awaiting_validation, "
+            "run python scripts/env.py validate and record the new policy's aggregate result. "
+            "Start each subsequent round with a fresh target probe. Finish at ready_to_finish. "
             "training/ contains the initial training recipe. You may reuse it unchanged "
             "or modify rewards, curricula and training code when the feedback warrants it. "
             "Keep the task goal and success checks fixed. "
@@ -526,6 +526,13 @@ def run_session(cfg: dict, run_dir: str | Path) -> dict:
                 result["session_returncode"] != 0 or not _session_finished(run)
             ):
                 result["reason"] = "session_exited"
+            # 探测启动后的失败会结束按轮会话，把具体原因带入宿主运行摘要。
+            state_path = run / "session-result.json"
+            if result["reason"] in ("session_exited", "session_event_pipe_closed", "agent_exited"):
+                with suppress(OSError, ValueError):
+                    state = json.loads(state_path.read_text(encoding="utf-8"))
+                    if isinstance(state, dict) and state.get("reason") == "target_probe_failed":
+                        result["reason"] = "target_probe_failed"
             result["finished_at"] = time.time()
 
             write_json(run / "runtime-result.json", result)

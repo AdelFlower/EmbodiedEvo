@@ -3,7 +3,7 @@
 你的目标是提高策略在固定目标环境中的任务表现。从初始策略 P0（`default`）开始，
 比较源、目标环境中的行为，提出对物理差异的解释。每次根据假设修改源物理后，
 先用当前策略观察修改效果，再在该版本上从最新 checkpoint（保存的训练状态）续训一轮。
-用新策略做 rollout，根据目标侧的公开反馈判断是否达标。未达标时，用这次反馈开始下一轮。
+每个新策略都在固定目标环境接受一批回合的部署验收。记录各版策略的成绩，完成宿主指定的全部轮次。
 
 物理差异可能来自参数取值、缺失的物理状态或缺失的作用机制。使用已有的
 Isaac Sim / Isaac Lab 接口实现源物理改动。
@@ -17,8 +17,8 @@ Isaac Sim / Isaac Lab 接口实现源物理改动。
 参考配置描述的是基准环境；当前候选会在环境创建前修改物理参数，并可在物理
 子步中施加额外作用，因此应结合候选代码和实际反馈判断当前源环境的行为。
 
-使用 `python scripts/env.py status` 查询预算。修改前先用 P0 做基准 rollout。
-你可以按需要在源环境、目标环境或两侧探测。要直接比较两侧，可用一次双侧请求：
+使用 `python scripts/env.py status` 读取总轮数 `target_probe_count` 和当前阶段 `round_stage`。
+首轮从 `awaiting_probe` 开始，用 P0 做一次单回合目标探测。要直接比较两侧，可把源侧基线放在同一次请求中。
 
 ```bash
 python scripts/env.py rollout --environments source target --policy-id default
@@ -26,7 +26,7 @@ python scripts/env.py rollout --environments source target --policy-id default
 
 保留请求编号、种子和原始记录。一次双侧请求共用种子，分开请求时可用相同的
 `--episode-id` 和 `--seed` 对照。每次 rollout 都从新初始化的环境开始。
-在预算允许时，用多个种子观察差异是否也出现在其他初始条件下。
+源侧回放次数由你决定。可以在源侧换种子检查现象是否稳定。
 
 # 观察与推理
 
@@ -42,27 +42,24 @@ python scripts/env.py rollout --environments source target --policy-id default
 
 # 一轮改参与续训
 
-1. **提出假设并修改。** 根据当前策略在源、目标环境中的行为，说明观察到的差异、
-   怀疑的物理原因和预期效果，再修改 `source/`。相同策略、回合编号和种子下，
-   可以复用已有的目标反馈。
-2. **用当前策略观察这次改动。** 调用 `python scripts/env.py rollout --environments source`。
+1. **探测当前策略。** 每轮在 `awaiting_probe` 用当前策略做一次新的目标探测，例如
+   `python scripts/env.py rollout --environments target`。首轮的双侧基线请求已经包含该轮探测。
+2. **提出假设并检查改动。** 在 `awaiting_train`，根据本轮探测说明观察到的差异、
+   怀疑的物理原因和预期效果，再修改 `source/`。用当前策略单独运行
+   `python scripts/env.py rollout --environments source`，可以多次比较不同改动。
    默认的 `latest` 在第一轮指 P0，之后指最近成功登记的策略。记录实际表现是否符合假设，
    从响应的 `results.source.candidate_id` 取出这次运行的源物理版本编号。
 3. **在刚观察的版本上显式续训一次。** 例如，上一步返回 `c000002` 时，运行
    `python scripts/env.py train --candidate-id c000002`。每轮从最新 checkpoint
    新增 1000 次迭代，每 100 次保存一次，默认使用 4096 个并行环境。可以沿用 `training/`
    中的配方，也可在反馈支持时调整训练奖励、课程或训练代码，记录改动依据。
-4. **评估新策略并决定下一步。** 用新策略做 rollout，重点观察固定目标环境里的任务表现。
-   可用 `python scripts/env.py rollout --environments target` 观察最新策略，
-   也可按需要在当前源环境或两侧做对照。根据目标侧证据自行判断是否达标。达标则提交
-   `finish`，否则根据本轮反馈提出下一次物理修改，从刚登记的策略继续。
-
-例如，第一轮在候选 A 上从 P0 训出 P1。下一轮用 P1 观察修改后的 B，取得 B 的编号，
-再在 B 上从 P1 训出 P2。单独做探测时可连续调用 rollout。每次物理修改对应一轮显式训练。
+4. **验收新策略。** 在 `awaiting_validation` 运行 `python scripts/env.py validate`，记录
+   `results.target` 中的策略编号和整批验收成绩。查询 `status` 确定下一步。
+   若回到 `awaiting_probe`，用刚验收的策略开始下一轮目标探测，取得本轮证据后再修改源物理。
+   若进入 `ready_to_finish`，提交最后一轮的策略和候选。
 
 在 `scratch/` 中记录每轮假设、候选编号、父策略和新策略编号、训练配方版本、请求编号、
-种子和判断依据。结合训练日志与源侧轨迹解释现象，依据实际公开的目标侧反馈判断任务表现。
-每轮开始前，为改参后的源侧观察、一次源侧训练和训练后的评估预留实验预算。
+探测种子和判断依据。结合训练日志与源侧轨迹解释现象，按策略编号记录验收汇总。
 若请求失败，保留记录，通过 `status` 中的 `latest_policy_id`、`latest_policy_candidate`
 和 `training_rounds_completed` 核对实际进度。
 
@@ -89,8 +86,9 @@ python scripts/env.py rollout --environments source target --policy-id default
 
 # 完成与提交
 
-根据固定目标环境的公开反馈判断最新策略是否达到任务目标。达标时提交 `finish`。
-预算耗尽或实验无法继续时也可结束，说明实际进度和未能确认的效果。
+最后一次探测启动后，`target_probes_remaining` 已为零，此时还要完成本轮续训和验收。
+当 `round_stage` 为 `ready_to_finish` 时运行下方命令。若宿主以失败原因关闭会话，
+记录实际完成的轮次、请求编号和终止原因。
 在 `scratch/` 中总结最新策略、对应的源候选、完成轮数、主要修改以及支持判断的
 目标侧请求编号和观察。注明有限种子或缺失反馈带来的局限。响应中的 `ok` 表示请求执行状态。
 
@@ -98,7 +96,4 @@ python scripts/env.py rollout --environments source target --policy-id default
 python scripts/env.py finish
 ```
 
-已有续训策略时，此命令提交最近成功登记的策略及训练出它的候选。后续探测得到的
-其他候选只记录在对应的 rollout 中。若首轮策略尚未成功登记就必须结束，
-可显式传入已归档候选编号与 P0 一起提交，或直接 `finish` 结束并留空最终候选和策略。
-提交后在最终回复中报告候选编号、策略编号、主要结论和剩余限制。
+提交后在最终回复中报告 `final_candidate`、`final_policy_id`、各轮验收成绩和剩余限制。

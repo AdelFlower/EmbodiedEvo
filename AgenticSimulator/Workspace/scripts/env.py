@@ -59,10 +59,10 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="command", required=True)
     sub.add_parser(
-        "status", help="查询最新策略、对应的训练候选和剩余预算",
+        "status", help="查询当前轮次、阶段、剩余探测次数和各轮验收结果",
         description=(
-            "latest_policy_id 是最新策略编号，latest_policy_candidate 是训练出它的源环境候选编号。"
-            "首轮策略成功登记前，两者分别为 default（P0）和 null。查询状态不消耗实验预算。"
+            "round_stage 给出当前阶段，target_probes_remaining 是剩余目标探测次数。"
+            "rounds 记录每轮的策略、源候选和已发布的验收汇总。"
         ),
     )
 
@@ -71,7 +71,7 @@ def main(argv=None):
         description=(
             "rollout 只做探测，默认使用最新策略。source 使用本次请求时工作区里的 source/，"
             "并在 results.source.candidate_id 中返回这份物理代码的编号。"
-            "target 使用固定目标环境，可用于判断最新策略是否达标。"
+            "源侧可自由回放。包含 target 的请求在 awaiting_probe 阶段用当前策略做本轮目标探测。"
         ),
     )
     rollout.add_argument(
@@ -80,7 +80,7 @@ def main(argv=None):
     )
     rollout.add_argument(
         "--policy-id", default="latest",
-        help="策略标识：latest 为最新策略（默认），default 为 P0，也可指定训练返回的策略编号",
+        help="默认 latest 表示当前策略。源侧也可用历史编号或初始策略 default；目标探测须使用当前策略",
     )
     rollout.add_argument("--episode-id", type=int, default=0, help="宿主配置中的回合编号，从 0 开始")
     rollout.add_argument(
@@ -93,28 +93,27 @@ def main(argv=None):
         description=(
             "使用 training/ 中的配方续训，可沿用原配方或按需修改。"
             "每次从最新 checkpoint 续训 1000 次迭代，每 100 次迭代保存 checkpoint。"
-            "训练后可单独调用 rollout 观察新策略。"
+            "新策略登记后调用 validate 进行部署验收。"
         ),
     )
     train.add_argument(
-        "--candidate-id",
-        help=(
-            "首次训练必须传入源侧 rollout 返回的候选编号。修改源物理参数后，传入本次观察得到的新编号。"
-            "省略时沿用训练出最新策略的候选，可通过 status 的 latest_policy_candidate 查看。"
-        ),
+        "--candidate-id", required=True,
+        help="本轮目标探测后，用当前策略单独完成源侧回放所得的候选编号",
     )
     train.add_argument(
         "--num-envs", type=int,
         help="并行环境数量；省略时使用宿主默认值 4096",
     )
 
-    finish = sub.add_parser("finish", help="结束会话，默认提交最新续训策略及对应的源环境候选")
+    sub.add_parser(
+        "validate", help="在固定目标环境验收本轮新策略",
+        description="在 awaiting_validation 阶段执行。宿主选择本轮策略和验收种子，返回整批汇总。",
+    )
+
+    finish = sub.add_parser("finish", help="在 ready_to_finish 阶段提交最后一轮验收的策略及源候选")
     finish.add_argument(
         "--candidate-id",
-        help=(
-            "已有续训策略时，省略即提交最新策略及其训练候选，显式传入的编号须与该候选一致。"
-            "首轮策略成功登记前，可指定已归档的源候选与 P0 一起提交，也可省略编号直接结束。"
-        ),
+        help="可选。显式传入时须与训练出最后一轮验收策略的候选编号一致",
     )
 
     args = parser.parse_args(argv)
@@ -128,8 +127,7 @@ def main(argv=None):
         if args.seed is not None:
             payload["seed"] = args.seed
     elif args.command == "train":
-        if args.candidate_id is not None:
-            payload["candidate_id"] = args.candidate_id
+        payload["candidate_id"] = args.candidate_id
         if args.num_envs is not None:
             payload["num_envs"] = args.num_envs
     elif args.command == "finish" and args.candidate_id is not None:

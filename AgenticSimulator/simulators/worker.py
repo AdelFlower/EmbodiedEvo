@@ -12,7 +12,8 @@ target.physics 和可选 gpu_lock_dir 等宿主路径以此为基准，不以运
 源/目标 rollout 和源训练的 env_config_path 均固定使用 policies.default 的
 params/env.yaml，checkpoint 和 agent.yaml 则来自所选策略。源侧在固定基础上
 应用候选物理，训练时另执行当前 training 配方，不从上一轮 env.yaml 重复叠加校准。
-目标侧应用固定 target.physics；省略时直接使用该基础环境。
+目标侧应用固定 target.physics；省略时直接使用该基础环境。validate 在一个目标进程内
+加载本轮策略并完成整批验收，按 target_feedback.validation 发布汇总。
 默认用当前 session 进程的 sys.executable 启动仿真，因此应在具备 Isaac Sim
 依赖的 Python 环境中启动 session。仅需独立仿真解释器时才配置可选的 python
 路径；不依赖固定的机器目录、Conda 环境名称或 PATH 中的 python 命令。
@@ -29,7 +30,7 @@ iterations 和 num_envs（默认 4096）。每次源 rollout 归档当前工作�
 训练代码使用独立 CandidateStore 归档；training-state.json 保存候选、策略链
 和最新策略位置，仅记录当前会话，不提供跨会话恢复。
 session 传入 timeout_sec=None 时，等待 GPU、执行和反馈发布均不设请求时限；
-训练使用此模式，等待子进程完成或报错。rollout 继续使用传入的有限时限。
+训练和部署验收使用此模式，等待子进程完成或报错。rollout 使用传入的有限时限。
 子进程将 adapter 输出写入 output_dir，向 report_path 写入：
     {"ok": true, "result": <adapter 返回字典>}
 预期实验失败使用 ok=false，可在 error 中保存诊断，已有 result 仍保留。
@@ -92,13 +93,15 @@ class ExperimentExecutor:
             self.settings["gpus"], self.settings.get("per_gpu", 1),
             directory=self._path(lock_dir) if lock_dir is not None else None,
         )
-        self.feedback = self.settings.get("target_feedback", {
-            "fields": ["steps", "step_dt"],
-            "artifacts": ["videos.overview", "videos.wrist"],
-        })
-        # 字段与文件分别声明，避免把 artifacts 原路径当普通字段直接公开。
-        if "artifacts" in self.feedback.get("fields", []):
-            raise ValueError("Declare target artifacts in target_feedback.artifacts")
+        feedback = self.settings["target_feedback"]
+        self.target_feedback = {"rollout": feedback, "validate": feedback["validation"]}
+        for op, rules in self.target_feedback.items():
+            for name in ("fields", "artifacts"):
+                values = rules.get(name, [])
+                if not isinstance(values, list) or not all(isinstance(key, str) for key in values):
+                    raise ValueError(f"Target {op} feedback {name} must be a list of strings")
+            if "artifacts" in rules.get("fields", []):
+                raise ValueError(f"Declare target {op} files in the artifacts list")
         self.process = None
         self.lease = None
 
@@ -165,6 +168,8 @@ class ExperimentExecutor:
                         if key in result:
                             published[key] = result[key]
                     published["diagnostic"] = str(exc)
+                elif "policy_id" in result:
+                    published["policy_id"] = result["policy_id"]
                 results[side] = published
             write_json(Path(public_dir) / side / "result.json", results[side])
         return {"ok": all(item["ok"] for item in results.values()), "results": results}
@@ -172,11 +177,16 @@ class ExperimentExecutor:
     def _prepare_request(self, request, request_id, private_dir):
         """解析宿主配置，固定源代码；每侧只收到自己需要的配置。"""
         op = request["op"]
-        if op not in ("rollout", "train"):
+        if op not in ("rollout", "train", "validate"):
             raise ValueError(f"Unsupported experiment operation: {op}")
         sides = ["source"] if op == "train" else request["environments"]
         policy_id = request.get("policy_id", "latest")
-        if op == "train" or policy_id == "latest":
+        if op == "validate":
+            if sides != ["target"]:
+                raise ValueError("Deployment validation requires the target environment")
+            if not isinstance(policy_id, str) or not policy_id or policy_id == "latest":
+                raise ValueError("Deployment validation requires an explicit policy_id")
+        elif op == "train" or policy_id == "latest":
             policy_id = self.training_state["latest_policy_id"]
         jobs = {}
         for side in sides:
@@ -188,6 +198,8 @@ class ExperimentExecutor:
                 policy = self._policy(policy_id)
                 settings = self.settings[side]
                 adapter_config = {**settings.get("adapter_config", {}), **policy}
+                if op in ("train", "validate"):
+                    adapter_config["record_video"] = False
                 # 两侧均从固定基准搭建环境，避免将上一轮已校准的配置再次应用物理改动。
                 # 训练奖励和课程由当前 training 配方设置，策略与算法配置仍使用所选版本。
                 baseline_policy = self._policy("default")
@@ -210,13 +222,12 @@ class ExperimentExecutor:
                         raise ValueError("iterations must be a positive integer")
                     if type(num_envs) is not int or num_envs < 1:
                         raise ValueError("num_envs must be a positive integer")
-                    adapter_config["record_video"] = False
                     job.update(iterations=iterations, num_envs=num_envs)
                 else:
                     episode_id = request["episode_id"]
                     episode = copy.deepcopy(self.settings["episodes"][episode_id])
                     episode["episode_id"] = episode_id
-                    # 两侧复用 session 为本次 rollout 确定的种子。
+                    # 双侧探测共用种子；验收使用 session 指定的批次起始种子。
                     episode["seed"] = request["seed"]
                     job["episode"] = episode
 
@@ -386,8 +397,16 @@ class ExperimentExecutor:
                 if key in result:
                     published[key] = result[key]
         else:
+            feedback = self.target_feedback[result["op"]]
+            fields = feedback.get("fields", [])
+            if result["op"] == "validate":
+                if not result["ok"]:
+                    # 失败的批次只发布执行状态；原始报告和部分回合留在宿主。
+                    raw = {}
+                elif any(key not in raw for key in fields):
+                    raise ValueError("Deployment validation report is missing configured summary fields")
             published = {
-                key: raw[key] for key in self.feedback.get("fields", []) if key in raw
+                key: raw[key] for key in fields if key in raw
             }
             if "policy_id" in result:
                 published["policy_id"] = result["policy_id"]
@@ -410,7 +429,7 @@ class ExperimentExecutor:
                     if child:
                         destination[key] = child
                     continue
-                if environment == "target" and ".".join(parts) not in self.feedback.get("artifacts", []):
+                if environment == "target" and ".".join(parts) not in feedback.get("artifacts", []):
                     continue
                 if deadline is not None and time.monotonic() >= deadline:
                     raise TimeoutError("Request deadline reached while publishing artifacts")

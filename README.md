@@ -1,6 +1,6 @@
 # AgenticSimulator
 
-AgenticSimulator 让编码 Agent 根据机器人在两个模拟环境里的表现校准源环境。Agent 先用同一策略在源环境和固定的目标环境各运行一个回合，对照反馈，修改源物理实现，然后在该版本上继续训练策略。它可以用目标环境公开的录像观察新策略的表现，再决定继续修改还是提交结果。
+AgenticSimulator 让编码 Agent 根据机器人在源环境和固定目标环境中的表现校准源物理。每轮从一次新的目标探测开始：Agent 用当前策略运行一个回合，根据公开反馈提出物理改动，自行决定在源环境回放多少次，再选定一个已观察的源物理版本继续训练。宿主随后用新策略在固定目标环境做整批部署验收，记录这一版的成绩。完成所有轮次和最后一次验收后，Agent 提交最终策略及其源物理版本。
 
 ## 安装与资源准备
 
@@ -22,26 +22,19 @@ docker build -t embodiedevo-agent:latest docker/agent
 
 ## 启动一次校准会话
 
-选择一个任务，在仓库根目录运行对应命令。每次指定一个新目录，目录名以年月日时分（`YYYYMMDDHHMM`）开头。调度器在该目录保存任务配置、Agent 工作区、日志和实验结果。
-
-**举方块**
-
-```bash
-agenticsimulator --config AgenticSimulator/tasks/lift_cube/task.toml \
-  --run-dir "AgenticSimulator/runs/$(date +%Y%m%d%H%M)_lift_cube"
-```
-
-**击球穿孔**
+击球穿孔任务已接入按轮验收流程。在仓库根目录执行下列命令，每次指定一个以年月日时分（`YYYYMMDDHHMM`）开头的新目录。调度器在该目录保存任务配置、Agent 工作区、日志和实验结果。
 
 ```bash
 agenticsimulator --config AgenticSimulator/tasks/strike_ball/task.toml \
   --run-dir "AgenticSimulator/runs/$(date +%Y%m%d%H%M)_strike_ball"
 ```
 
-也可以用 `python -m AgenticSimulator.orchestrator` 加上相同参数启动。每个任务的 `task.toml` 指定模型、GPU、实验次数预算和目标环境允许公开的反馈。默认使用启动命令所用的 Python 运行仿真。如果调度器与仿真器分别安装在两个环境中，可以在任务现有的 `[experiment]` 表中用 `python` 指定仿真解释器路径。
+击球任务的 `[session]` 中设置了 `target_probe_count = 4`，修改此值即可调整会话轮数。每个新策略单独验收 100 个回合，以球被击中并完整穿孔的回合比例计算成功率。目标探测在进程启动时占用一次探测配额，验收批次单独计数。[击球任务配置](AgenticSimulator/tasks/strike_ball/task.toml)
+
+也可以用 `python -m AgenticSimulator.orchestrator` 加上相同参数启动。默认使用启动命令所用的 Python 运行仿真。如果调度器与仿真器分别安装在两个环境中，可以在任务现有的 `[experiment]` 表中用 `python` 指定仿真解释器路径。
 
 ## 查看实验记录
 
-运行目录中的 `runtime-result.json` 记录会话结束原因、进程退出状态和清理情况。要判断策略在任务中的表现，查看工作区中的实验反馈和录像。目标环境的物理实现保存在宿主机上，Agent 只接收任务配置公开的字段和文件。[工作区操作手册](AgenticSimulator/Workspace/tools.md)
+运行目录中的 `runtime-result.json` 记录会话结束原因、进程退出状态和清理情况。查看 `session-result.json` 的 `rounds`，可以找到每轮的探测请求、训练候选、新策略和验收成绩。工作区中的 `observations/<request_id>/result.json` 保存对应请求的公开反馈。探测公开的字段和文件由 `[experiment.target_feedback]` 指定，验收汇总由 `[experiment.target_feedback.validation]` 指定。[工作区操作手册](AgenticSimulator/Workspace/tools.md)
 
 第三方材料及其来源见[第三方说明](THIRD_PARTY_NOTICES.md)。

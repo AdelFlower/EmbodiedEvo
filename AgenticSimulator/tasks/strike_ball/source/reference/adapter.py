@@ -1,4 +1,4 @@
-"""把原生击球环境接入宿主的单回合回放和源侧训练。Isaac Sim 由宿主启动。"""
+"""把原生击球环境接入宿主的单回合回放、源侧训练和部署验收。"""
 
 from __future__ import annotations
 
@@ -9,7 +9,10 @@ import json
 import math
 from pathlib import Path
 
-from AgenticSimulator.orchestrator.files import write_json
+from AgenticSimulator.orchestrator.files import append_jsonl, write_json
+
+
+DEPLOYMENT_EPISODES = 100
 
 
 class StrikeBallAdapter:
@@ -223,6 +226,42 @@ class StrikeBallAdapter:
                 "contact_substep": shot["contact_substep"][0].item(),
             },
             "artifacts": artifacts,
+        }
+        write_json(output / "result.json", result)
+        return result
+
+    def validate_deployment(self, episode: dict, output_dir: str | Path) -> dict:
+        """在已加载的策略上完成整批验收；逐回合记录留在宿主的输出目录。"""
+        import torch
+
+        if self.policy is None:
+            raise RuntimeError("Call open() before validate_deployment()")
+        output = Path(output_dir)
+        output.mkdir(parents=True, exist_ok=False)
+        successes = 0
+        env = self.env
+        with torch.inference_mode():
+            for index in range(DEPLOYMENT_EPISODES):
+                # 从宿主给出的起始种子派生不同的回合种子，便于复查本批初态。
+                seed = (episode["seed"] + index) % (2**31)
+                observations, _ = env.reset(seed=seed)
+                for _ in range(env.max_episode_length):
+                    action = self.policy(observations["policy"])
+                    observations, _, terminated, truncated, extras = env.step(action)
+                    if (terminated | truncated)[0].item():
+                        passed = extras["shot"]["passed"][0].item()
+                        break
+                else:
+                    raise RuntimeError("Strike episode reached its horizon without a native termination")
+                append_jsonl(output / "episodes.jsonl", {
+                    "episode_number": index + 1, "seed": seed, "passed": passed,
+                })
+                successes += int(passed)
+
+        result = {
+            "episodes_completed": DEPLOYMENT_EPISODES,
+            "successes": successes,
+            "success_rate": successes / DEPLOYMENT_EPISODES,
         }
         write_json(output / "result.json", result)
         return result

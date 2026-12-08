@@ -9,7 +9,7 @@
 
 可以把本文件看成“配置检查站”：读取配置 → 补齐可选项 → 检查格式 →
 把框架需要的路径变成绝对路径。这里只检查配置，不启动容器或模拟器。
-TOML 不支持 null；可选的总时限和预算字段省略时，加载器补为 None。
+每个任务都通过 session.target_probe_count 指定必须完成的探测轮数。
 """
 
 from __future__ import annotations
@@ -141,8 +141,6 @@ def load_config(path: str | Path) -> dict:
     # timeout 从 Agent 启动后限制整段会话，None 表示不设该总时限。
     session.setdefault("startup_timeout_sec", 120)
     session.setdefault("timeout_sec", None)
-    session.setdefault("source_budget", None)
-    session.setdefault("target_budget", None)
 
     _positive(
         session["startup_timeout_sec"],
@@ -156,20 +154,27 @@ def load_config(path: str | Path) -> dict:
     if session["timeout_sec"] is not None:
         _positive(session["timeout_sec"], "session.timeout_sec")
 
-    # 预算按每侧实际启动的实验计数；0 表示不允许启动，None 表示不设上限。
-    # type(...) is int 会拒绝 True/False，避免把布尔值误当成次数。
-    for name in ("source_budget", "target_budget"):
-        value = session[name]
-        if value is not None and (type(value) is not int or value < 0):
-            raise ValueError(
-                f"session.{name} must be a nonnegative integer or null"
-            )
+    count = session.get("target_probe_count")
+    if type(count) is not int or count <= 0:
+        raise ValueError("session.target_probe_count is required and must be a positive integer")
 
     # 实验设置直接内嵌在 task.toml，不再读取第二份配置文件。
     experiment = _object(cfg.get("experiment"), "experiment")
 
     # adapter 指定接入方式；这里只检查名字，实际加载工作由执行层负责。
     _text(experiment.get("adapter"), "experiment.adapter")
+
+    # 每个任务自行命名验收指标，宿主按此列表发布整批结果。
+    feedback = _object(experiment.get("target_feedback"), "experiment.target_feedback")
+    validation_path = "experiment.target_feedback.validation"
+    validation = _object(feedback.get("validation"), validation_path)
+    fields = validation.get("fields")
+    if not isinstance(fields, list) or not fields:
+        raise ValueError(f"{validation_path}.fields must be a nonempty list of summary field names")
+    for index, field in enumerate(fields):
+        _text(field, f"{validation_path}.fields[{index}]")
+    if "artifacts" in fields:
+        raise ValueError(f"Declare validation files in {validation_path}.artifacts")
 
     # policy、目标物理等路径由 worker 按 config_dir 解析；source.physics
     # 保持相对候选目录的含义。此处不导入 adapter 或解释具体任务配置。

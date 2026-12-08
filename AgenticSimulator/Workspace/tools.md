@@ -1,7 +1,7 @@
 # 实验工具、源物理与训练接口
 
-通过 `python scripts/env.py` 向宿主请求 rollout 或训练、读取会话状态，以及提交
-最终候选和策略。客户端只发送请求；策略加载、仿真、训练和反馈发布由宿主完成。
+通过 `python scripts/env.py` 查询状态、运行单回合回放（rollout）、续训、部署验收和提交结果。
+宿主负责策略加载、仿真、训练和反馈发布。
 所有命令示例均在工作区根目录执行。
 
 每次 rollout 都在新建的仿真进程中初始化并运行一个回合。上次实验中的物理
@@ -41,30 +41,38 @@ workspace/
 python scripts/env.py status
 ```
 
-不运行实验，也不消耗源或目标实验预算。返回 JSON，主要字段如下：
+查询状态不会启动实验。返回的 JSON 包含以下字段。
 
 | 字段 | 含义 |
 | --- | --- |
 | `ok` | 请求是否正常处理 |
 | `closed`、`reason` | 会话是否已关闭及当前状态原因 |
-| `phase` | 兼容字段。首轮策略成功登记前为 `calibration`，登记后为 `training` |
-| `calibrated_candidate` | `latest_policy_candidate` 的兼容字段，两者取值相同 |
+| `round_number`、`round_stage` | 从 1 开始的轮次及当前阶段，下一步操作见下表 |
+| `target_probe_count`、`target_probes_used`、`target_probes_remaining` | 规定的总探测次数、已启动的目标探测次数和剩余次数 |
+| `validations_started` | 已启动的目标验收批次数，包括启动后失败的批次 |
+| `rounds` | 按轮记录探测、选定源候选的回放、续训和验收的请求编号，以及关联的候选、策略和已发布的验收汇总 |
 | `latest_policy_id` | 最新成功登记的策略编号，初始为 `default`（P0） |
 | `latest_policy_candidate` | 训练出最新策略的源物理候选编号，首轮策略成功登记前为 `null` |
 | `training_rounds_completed` | 已成功训练并登记策略的轮数，不含 P0 |
 | `training_iterations_per_request` | 每轮新增训练量，当前固定为 1000 iterations |
 | `training_num_envs_default` | 默认并行环境数量，当前为 4096 |
 | `requests_used` | 已登记的执行请求数，不是某一侧的实验次数 |
-| `experiments_used` | source、target 各自已使用的次数 |
-| `experiments_remaining` | 各侧剩余次数；`null` 表示未设置上限 |
+| `experiments_used` | 两侧实际启动的进程数。源侧包括回放和训练，目标侧包括探测和验收 |
 | `latest_request` | 最近登记的执行请求编号 |
 | `active_request` | 当前记录为执行中的请求编号；没有则为 `null` |
 | `final_candidate` | 已选择的最终候选编号；未选择则为 `null` |
 | `final_policy_id` | 最终提交的策略编号；尚未提交或无候选提交时为 `null` |
 
-开始工作及决定下一次实验前，使用状态中的实时计数安排预算。
-看 `training_rounds_completed` 了解已成功登记的轮数，看 `closed` 判断会话是否结束。
-源侧探测返回的候选编号属于本次 rollout。只有新策略成功登记后，状态中的策略与训练候选才会一起更新。
+| `round_stage` | Agent 的操作 |
+| --- | --- |
+| `awaiting_probe` | 用当前策略在目标环境做本轮探测，可在同一请求中加入源侧回放 |
+| `probing` | 目标探测进程已启动，等待本次请求完成 |
+| `awaiting_train` | 根据本轮探测修改源物理，单独回放源环境，选定候选后续训 |
+| `awaiting_validation` | 用 `validate` 验收本轮新登记的策略 |
+| `ready_to_finish` | 最后一轮验收已完成，用 `finish` 提交 |
+| `incomplete` | 已启动的目标探测失败，会话关闭，查看该请求记录及终止原因 |
+
+会话开放期间，单独的源侧回放次数不限，也不会推进阶段。
 
 ## rollout：使用指定策略观察表现
 
@@ -74,7 +82,7 @@ python scripts/env.py status
 python scripts/env.py rollout --environments source
 ```
 
-运行固定目标环境：
+在 `awaiting_probe` 运行固定目标环境，每轮一次：
 
 ```bash
 python scripts/env.py rollout --environments target
@@ -95,7 +103,7 @@ python scripts/env.py rollout --environments source target --policy-id default -
   省略时，宿主为本次请求随机生成一个种子，并在响应顶层的 `seed` 中返回。
 
 初始策略和回合条目由宿主任务配置决定，新策略在本会话训练成功后登记。
-同一策略编号可用于源侧或目标侧 rollout；历史策略可用于对照，续训始终使用最新策略。
+源侧可以用历史策略做对照。包含目标侧的请求须使用 `latest` 或当前策略的确切编号。
 
 `--policy-id` 指定本次回放使用的策略。任务适配器负责加载该策略所需的权重和配置。
 两侧都从固定 P0 的 `env.yaml` 恢复基础环境。源侧应用请求时工作区 `source/` 的
@@ -108,7 +116,7 @@ python scripts/env.py rollout --environments source target --policy-id default -
 任务定义的随机采样；即使回合编号不变，省略 `--seed` 的新请求也会重新生成种子。
 种子不改变固定目标的物理参数，也不扩大任务规定的随机采样范围。
 
-需要复查已有条件时，使用之前响应中的种子。例如，已有目标反馈的 `seed` 为
+需要复查已有条件时，使用之前响应中的种子。例如，首轮 P0 目标探测的 `seed` 为
 `123`，修改源代码后可运行：
 
 ```bash
@@ -121,8 +129,8 @@ python scripts/env.py rollout --environments source --policy-id default --episod
 仿真逐步完全确定；仍应结合实际反馈比较。
 
 每次请求源侧 rollout 时，宿主保存当前整个 `source/` 并在这份副本上运行。
-从 `results.source.candidate_id` 读取本次编号。本轮显式训练时传入该编号，
-即可用刚观察的物理版本续训。
+双侧探测产生的源候选用于基线对照。可用于本轮训练的编号来自探测完成后，
+在 `awaiting_train` 用当前策略**单独成功运行**源侧回放的 `results.source.candidate_id`。
 
 `reference/` 不随候选归档或复制到候选运行目录。目标单侧请求不保存源候选。
 一次只提交一个请求，等待返回后再修改 `source/` 或 `training/`，不在后台并发操作。
@@ -177,9 +185,8 @@ python scripts/env.py rollout --environments source --policy-id default --episod
 python scripts/env.py train --candidate-id c000002
 ```
 
-首次训练必须显式传入编号。已有成功登记的续训策略后，省略 `--candidate-id` 会沿用
-`status` 中的 `latest_policy_candidate`。例如，A 训出 P1 后又探测了 B，显式传 B
-是在 B 上从 P1 续训，省略编号则是在 A 上从 P1 续训。
+每轮都必须提供 `--candidate-id`。若本轮比较了多个源版本，使用选定回放返回的
+源候选编号 `results.source.candidate_id`。上例的 `c000002` 应替换为实际返回值。
 
 可以同时指定并行环境数量，例如 `python scripts/env.py train --candidate-id c000002 --num-envs 4096`。
 
@@ -193,8 +200,7 @@ python scripts/env.py train --candidate-id c000002
 每轮使用提交时的 `training/` 快照。可以直接沿用现有配方，也可以先修改再提交。
 宿主按本轮物理候选创建源环境，调用训练入口，登记本轮最后的 checkpoint。策略依次为
 `default`（P0）→ `p000001`（P1）→ `p000002`（P2）→ …。
-一次 `train` 完成一轮训练。随后可用 `python scripts/env.py rollout --environments target`
-在固定目标环境中观察新策略，也可按需要在当前源环境或两侧探测。
+新策略登记后进入 `awaiting_validation`，运行 `python scripts/env.py validate`。
 中间 checkpoint 保留在宿主，不单独分配可选策略编号。
 
 ### 训练反馈
@@ -221,6 +227,22 @@ python scripts/env.py train --candidate-id c000002
 配置和训练日志按实际产生的内容发布，训练反馈不包含自动评价结果或训练录像。
 训练或策略登记失败时，保留此前成功登记的策略和候选配对。若策略已登记但反馈发布失败，最新策略
 可能已经推进；结合返回的编号和 `status` 判断进度，不因 `ok=false` 自动重训。
+
+## validate：部署验收
+
+```bash
+python scripts/env.py validate
+```
+
+此命令只在 `awaiting_validation` 执行，不接收参数。宿主选择本轮新策略和私有的起始种子。
+一次验收在一个目标进程中完成整批回合。批量大小和成功判据由任务适配器定义。
+从 `results.target.policy_id` 核对策略，从 `results.target` 读取任务配置公开的汇总字段。
+例如，若任务提供 `episodes_completed`、`successes` 和 `success_rate`，它们分别表示完成回合数、成功数和成功比例。
+
+整批完成并发布后，本轮的 `rounds` 条目会记录 `validation_request_id` 和 `validation` 汇总。
+即使全部回合都未成功，一次完整验收也可以正常推进阶段。若批次中断或汇总发布失败，查阅请求记录和会话状态。
+验收进程启动时，`validations_started` 和 `experiments_used.target` 各增加一次，探测配额保持原值。
+进入下一轮时，物理改动仍须依据新一轮目标探测。
 
 ## 源物理模块
 
@@ -313,40 +335,33 @@ def train(env, agent_cfg, checkpoint, output_dir, iterations) -> dict:
 
 ## finish：提交最终候选和最新策略
 
-已有成功登记的续训策略时，提交最新策略及训练出它的源候选：
+在 `ready_to_finish` 阶段提交最后一轮验收的策略及其训练候选：
 
 ```bash
 python scripts/env.py finish
 ```
 
-例如，B 训出了 P2，之后即使又做了源侧探测，默认仍提交 P2 和 B。
+例如，若 P2 是最后一轮验收的策略，且由候选 B 训出，提交的配对就是 P2 和 B。
 显式传入 `--candidate-id` 时，编号必须与 `latest_policy_candidate` 一致。
 `finish` 只提交已有记录并结束会话。
 
-如果首轮策略尚未成功登记，`finish` 可直接结束会话，最终候选与策略均为空。
-此时也可指定已经归档的源候选与 P0 一起提交，例如 `python scripts/env.py finish --candidate-id c000001`
-（用实际返回的编号替换 `c000001`）。
-
-响应通过 `final_candidate` 和 `final_policy_id` 给出最终提交；未选择候选时两者
-为 `null`。成功结束后停止提交请求，宿主会关闭会话并清理资源。
+成功响应通过 `final_candidate` 和 `final_policy_id` 给出最终配对。宿主随后关闭会话并清理资源。
 
 ## 预算、时限和失败
 
-源、目标的实验次数上限由宿主任务配置分别指定；剩余次数以 `status` 为准。
-一次双侧 rollout 分别消耗两侧预算，一轮训练只消耗一次 source 预算，与并行
-环境数量和迭代次数无关。计数发生在对应仿真子进程成功启动后，之后的
-初始化失败、代码异常或超时仍计入；尚未启动的一侧不计入。
-`status` 和 `finish` 不消耗实验预算。
+目标探测进程启动时消耗一次探测配额，单侧目标探测与双侧探测的计数规则相同。
+准备或启动失败且目标进程尚未启动时，探测配额保留。已启动的目标探测失败会关闭会话，
+请求响应给出 `reason="target_probe_failed"`。双侧请求若只有源侧失败而目标探测成功，本轮仍进入
+`awaiting_train`。已用完探测配额时，本轮仍须完成续训和验收，提交时机看 `round_stage`。
 
-rollout 的单次请求时限由宿主的 `session.execution_timeout_sec` 指定，当前为
-1200 秒，包含准备、等待 GPU、所请求各侧的执行及反馈发布。双侧 rollout 共用
+rollout 的单次请求时限由宿主的 `session.execution_timeout_sec` 指定，
+包含准备、等待 GPU、所请求各侧的执行及反馈发布。双侧 rollout 共用
 这段时间。
 
-训练不设单次请求时限，等待 GPU、训练执行和反馈发布均不受上述 1200 秒限制。
-正常情况下完成本轮 1000 iterations 后保存并返回；执行报错仍按失败返回。
+训练和部署验收均无单次请求时限。客户端等待宿主执行和发布结果。
 
 会话总时限由 `session.timeout_sec` 单独控制，覆盖 Agent 启动后的整段工作时间，
-包括等待实验的时间。当前未设置；若设置，也会限制训练所在的会话。
+包括等待实验的时间。配置了总时限的会话中，训练和验收也受该时限约束。
 
 客户端在响应 `ok=true` 时返回退出码 0；响应失败或通信异常时返回非零退出码。
 通信中断不代表实验未执行，也不撤销已经消耗的预算。不要自动重发请求；先尝试

@@ -94,6 +94,31 @@ def spawn_robot(path, cfg, translation, orientation):
     return prim
 
 
+def add_spin_markers(body):
+    """Attach three dark visual spots to the ball's local frame."""
+    stage = body.GetStage()
+    material_path = body.GetParent().GetPath().AppendPath("Looks/SpinMarker")
+    paint = sim_utils.PreviewSurfaceCfg(diffuse_color=(0.012, 0.012, 0.012), roughness=0.9)
+    paint.func(str(material_path), paint)
+
+    # The asset's mesh has radius 0.5 before its 0.04 scale. Only the caps
+    # of these flattened spheres show through its surface. They have no collider.
+    spots = (
+        (Gf.Vec3d(1, -1, 0.6), 0.17),
+        (Gf.Vec3d(-1, -0.3, 0.4), 0.14),
+        (Gf.Vec3d(0.1, 1, -0.6), 0.11),
+    )
+    for index, (direction, width) in enumerate(spots):
+        normal = direction.GetNormalized()
+        spot = UsdGeom.Sphere.Define(stage, body.GetPath().AppendChild(f"SpinSpot{index}"))
+        spot.CreateRadiusAttr(1.0)
+        spot.AddTranslateOp().Set(normal * 0.47)
+        rotation = Gf.Rotation(Gf.Vec3d.ZAxis(), normal)
+        spot.AddOrientOp(UsdGeom.XformOp.PrecisionDouble).Set(rotation.GetQuat())
+        spot.AddScaleOp().Set(Gf.Vec3f(width, width, 0.038))
+        sim_utils.bind_visual_material(spot.GetPath(), material_path, stage=stage)
+
+
 def spawn_ball(path, cfg, translation, orientation):
     prim = sim_utils.spawn_from_usd(path, cfg, translation, orientation)
     body = prim.GetChild("Ball")
@@ -103,6 +128,7 @@ def spawn_ball(path, cfg, translation, orientation):
     surface = UsdPhysics.MaterialAPI(material.GetPrim())
     surface.CreateStaticFrictionAttr().Set(0.4)
     surface.CreateDynamicFrictionAttr().Set(0.4)
+    add_spin_markers(body)
     return prim
 
 

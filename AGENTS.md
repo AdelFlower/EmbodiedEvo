@@ -20,9 +20,8 @@ Users entrust you with important work because they trust you. Live up to that tr
 
 Before changing execution or evaluation, read the [README](README.md), the
 [workspace manual](AgenticSimulator/Workspace/tools.md) and the selected task's
-configuration at `AgenticSimulator/tasks/<task>/task.toml`. The README contains the setup
-and launch commands for [lift_cube](AgenticSimulator/tasks/lift_cube/task.toml) and
-[strike_ball](AgenticSimulator/tasks/strike_ball/task.toml).
+configuration at `AgenticSimulator/tasks/<task>/task.toml`. The README gives setup instructions
+and a launch example for the [strike_ball](AgenticSimulator/tasks/strike_ball/task.toml) calibration session.
 
 The host Python environment runs the simulator and training processes. The coding agent
 runs in Docker and edits source physics and training code in its workspace. Host-side task
@@ -35,11 +34,18 @@ private results and GPU access outside the agent container.
   name begins with `YYYYMMDDHHMM`. Keep results, credentials, environments and machine
   configuration outside Git.
 - Keep the target environment fixed. Preserve task goals, success checks, action and
-  observation conventions, control periods and raw feedback. Publish only the target
-  fields and artifacts listed in the task's `[experiment.target_feedback]` table.
-- Use the source and target budgets from the selected task configuration. Count each side
-  when its simulation process starts. A training run consumes one source experiment.
-  Failures after process start still count.
+  observation conventions, control periods and raw feedback. Use `[experiment.target_feedback]`
+  for target probe feedback and `[experiment.target_feedback.validation]` for deployment
+  validation feedback. Publish only the fields and artifacts declared for that operation.
+- Complete the number of rounds specified by `session.target_probe_count`. Begin each round
+  with one fresh target probe using the current policy. Use its feedback to change the source
+  physics. Source rollouts are unlimited. Train on a candidate successfully observed with the
+  current policy in a source-only rollout after that round's probe.
+- Validate each newly trained policy in the fixed target environment. The task adapter runs
+  the batch and determines episode success. Submit the final policy and its source candidate
+  when the last validation completes and the session reaches `ready_to_finish`.
+- Record each simulation process when it starts. A target probe uses one probe slot, including
+  when it subsequently fails. Count deployment validation batches separately from target probes.
 - Keep the record of which source candidate produced each policy. Preserve failed attempts
   and their evidence. Record a rerun separately only when evidence confirms an infrastructure
   failure. A timeout, crash or missing report alone is insufficient evidence.
