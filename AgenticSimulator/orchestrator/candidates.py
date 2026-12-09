@@ -41,6 +41,10 @@ class CandidateLimitReached(ValueError):
     """本轮名额已满，提交的源码也与已登记候选不同。"""
 
 
+class CandidateConflict(ValueError):
+    """提交的版本与本轮已有版本冲突。"""
+
+
 def _same_source(left: Path, right: Path) -> bool:
     """逐项比较两个宿主私有副本的相对路径、类型和普通文件内容。"""
     left_entries = {path.name: path for path in left.iterdir()}
@@ -229,16 +233,24 @@ class CandidateStore:
     def capture_proposal(
         self, source_dir: str | Path, *, request_id: str,
         round_candidate_ids: Collection[str], limit: int,
+        replace: str | None = None, replaced_candidate_ids: Collection[str] = (),
     ) -> str:
-        """对同一轮的快照去重，只有新的、尚有名额的方案才分配编号。"""
+        """普通登记占新名额，修正版沿用指定名额，两者均保留已有快照。"""
+        if replace is not None and replace not in round_candidate_ids:
+            raise CandidateConflict("Replacement requires an active candidate from this round")
         source = self._source_directory(source_dir)
         with tempfile.TemporaryDirectory(dir=self.root) as staging:
             snapshot = Path(staging) / "source"
             _copy_source(source, snapshot)
             for candidate_id in round_candidate_ids:
                 if _same_source(snapshot, self.source_path(candidate_id)):
+                    if replace is not None:
+                        raise CandidateConflict(f"Replacement source matches {candidate_id}")
                     return candidate_id
-            if len(round_candidate_ids) >= limit:
+            for candidate_id in replaced_candidate_ids:
+                if _same_source(snapshot, self.source_path(candidate_id)):
+                    raise CandidateConflict(f"This source was already replaced in candidate {candidate_id}")
+            if replace is None and len(round_candidate_ids) >= limit:
                 raise CandidateLimitReached(f"All {limit} source candidates are already registered")
             with self._new_archive(request_id) as (record, destination):
                 snapshot.rename(destination)

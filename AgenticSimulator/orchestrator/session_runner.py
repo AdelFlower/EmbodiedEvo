@@ -30,6 +30,7 @@ from datetime import datetime
 from pathlib import Path
 
 from . import launch_agent
+from .config import training_schedule
 from .files import write_json
 
 
@@ -97,6 +98,23 @@ def agent_command(
     # 名字既交给 docker run，也返回给清理逻辑，用于精确删除本次容器。
     name = f"agenticsimulator-{os.getpid()}-{time.time_ns()}"
 
+    if training_schedule(cfg["session"]) == "after_all_probes":
+        schedule_prompt = (
+            "Use P0 (policy_id default) for every target probe and candidate comparison. "
+            "When status.next_action is target_probe after a comparison, take any further source "
+            "rollouts you need, then run python scripts/env.py rollout --environments target to begin the next round. "
+            "You may build on an earlier candidate; retain its ID and evidence in scratch/. "
+            "When next_action is train after the final comparison, consider every round's candidates "
+            "and target observations. Choose one candidate from any round, train it once from P0, "
+            "then validate the resulting policy."
+        )
+    else:
+        schedule_prompt = (
+            "Compare this round's candidates with its target probe. When status.next_action is train, "
+            "choose one candidate from this round, train once and validate the new policy. "
+            "Use the selected source as the next round's baseline and the newly trained policy for its probe."
+        )
+
     # inner 是容器内部的 CLI 命令；它通过工作区文档了解任务和可用工具。
     inner = launch_agent.agent_argv(
         preset,
@@ -104,18 +122,24 @@ def agent_command(
             "Read instruction.md and tools.md. "
             "Source-environment reference files are read-only in reference/; "
             "edit source/ to change physics. "
-            "Read round_stage, target_probe_count and source_candidates_per_round with "
+            "Read training_schedule, round_stage, next_action, target_probe_count and source_candidates_per_round with "
             "python scripts/env.py status. Preserve the initial source in scratch/ as the first baseline. "
-            "In awaiting_probe, run one target rollout with the current policy. "
+            "Begin with one target rollout using the initial policy. "
             "In awaiting_train, use that probe's public feedback to design the configured number "
-            "of source physics candidates. Start each from the same round baseline. Implement each "
-            "once in source/, then run python scripts/env.py propose --description <change>. "
+            "of source physics candidates. Start each from the same round baseline. Implement its "
+            "chosen physical adjustment in source/, then run python scripts/env.py propose --description <change>. "
             "Keep a copy in scratch/ keyed by the returned candidate_id. For each candidate run "
             "python scripts/env.py rollout --environments source --candidate-id <candidate_id> "
-            "with the current policy. You may repeat these rollouts as often as needed. "
-            "Compare all candidates to the observed target behavior, then run python scripts/env.py "
-            "train --candidate-id <best_candidate_id> --reason <comparison>. Use the selected copy "
-            "as the next round's source baseline. In awaiting_validation, "
+            "with this round's probe policy. You may repeat these rollouts as often as needed. "
+            "If a source rollout returns can_replace=true, inspect its diagnostic and logs. Restore that "
+            "candidate's source from scratch/ and repair its implementation while preserving its intended "
+            "physics. Submit the repair with propose --replace <failed_candidate_id> --description <repair>. "
+            "Save the repaired source under the new ID and roll it out with the same probe policy. "
+            "A completed rollout counts even when the task outcome is poor. Use the active IDs in "
+            "each round's candidates for comparisons and training selection. "
+            f"{schedule_prompt} "
+            "For training, run python scripts/env.py train --candidate-id <best_candidate_id> "
+            "--reason <comparison>. In awaiting_validation, "
             "run python scripts/env.py validate and record the new policy's aggregate result. "
             "Start each subsequent round with a fresh target probe. Finish at ready_to_finish. "
             "training/ contains the initial training recipe. You may reuse it unchanged "

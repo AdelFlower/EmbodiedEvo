@@ -47,7 +47,9 @@ python scripts/env.py status
 | --- | --- |
 | `ok` | 请求是否正常处理 |
 | `closed`、`reason` | 会话是否已关闭及当前状态原因 |
-| `round_number`、`round_stage` | 从 1 开始的轮次及当前阶段，下一步操作见下表 |
+| `round_number`、`round_stage` | 从 1 开始的探测轮次及当前阶段 |
+| `training_schedule` | `after_each_probe` 表示逐轮续训，`after_all_probes` 表示全部轮次比较完成后统一续训 |
+| `next_action` | 当前可以推进会话的动作，见下表 |
 | `target_probe_count`、`target_probes_used`、`target_probes_remaining` | 规定的总探测次数、已启动的目标探测次数和剩余次数 |
 | `source_candidates_per_round` | 每轮必须登记并比较的不同源物理方案数 |
 | `validations_started` | 已启动的目标验收批次数，包括启动后失败的批次 |
@@ -55,7 +57,7 @@ python scripts/env.py status
 | `latest_policy_id` | 最新成功登记的策略编号，初始为 `default`（P0） |
 | `latest_policy_candidate` | 训练出最新策略的源物理候选编号，首轮策略成功登记前为 `null` |
 | `training_rounds_completed` | 已成功训练并登记策略的轮数，不含 P0 |
-| `training_iterations_per_request` | 每轮新增训练量，当前固定为 1000 iterations |
+| `training_iterations_per_request` | 每次训练请求的新增迭代数，当前固定为 1000 |
 | `training_num_envs_default` | 默认并行环境数量，当前为 4096 |
 | `requests_used` | 已登记的执行请求数，不是某一侧的实验次数 |
 | `experiments_used` | 两侧实际启动的进程数。源侧包括回放和训练，目标侧包括探测和验收 |
@@ -64,16 +66,18 @@ python scripts/env.py status
 | `final_candidate` | 已选择的最终候选编号；未选择则为 `null` |
 | `final_policy_id` | 最终提交的策略编号；尚未提交或无候选提交时为 `null` |
 
-| `round_stage` | Agent 的操作 |
+| `next_action` | Agent 的操作 |
 | --- | --- |
-| `awaiting_probe` | 用当前策略在目标环境做本轮探测，可在同一请求中加入源侧回放 |
-| `probing` | 目标探测进程已启动，等待本次请求完成 |
-| `awaiting_train` | 登记各套方案，逐套按编号回放，比较完所有候选后选择一套续训 |
-| `awaiting_validation` | 用 `validate` 验收本轮新登记的策略 |
-| `ready_to_finish` | 最后一轮验收已完成，用 `finish` 提交 |
-| `incomplete` | 已启动的目标探测失败，会话关闭，查看该请求记录及终止原因 |
+| `target_probe` | 用 `rollout --environments target` 开始新一轮探测，可在同一请求中加入源侧基线回放 |
+| `compare_candidates` | 完成本轮候选登记，用本轮探测策略逐套单独回放源侧 |
+| `train` | 提交选定的候选编号和理由，续训一次 |
+| `validate` | 在固定目标环境验收刚登记的新策略 |
+| `finish` | 提交最终策略及其训练候选 |
+| `null` | 查看当前阶段和会话状态。目标探测执行中可等待结果，会话关闭后可查看结束原因 |
 
-会话开放期间，单独的源侧回放次数不限，也不会推进阶段。
+会话开放期间，单独的源侧回放次数不限。统一续训模式的中间轮比较完成后，
+`round_stage` 仍为 `awaiting_train`，而 `next_action` 已是 `target_probe`。此时可以继续回放当轮候选，
+也可以直接请求下一次目标探测。只有 `next_action` 为 `train` 时才能启动训练。
 
 ## 用 propose 登记一套源物理方案
 
@@ -85,21 +89,40 @@ python scripts/env.py propose --description "将物体质量设置为本轮基�
 
 宿主保存当前 `source/` 的完整副本（快照），在成功响应的顶层返回 `candidate_id`。保存这个编号及对应的源码副本，
 供后续回放、选择和准备下一轮基线使用。登记会生成请求编号，但不会启动仿真或占用目标探测次数。
-同一轮重复登记文件路径和内容完全相同的源码时，宿主返回已有编号。名额用完后提交新方案会返回 `candidate_limit_reached`。
+普通登记的源码与本轮 `candidates` 中某个版本完全相同时，宿主返回已有编号。名额用完后提交新方案会返回 `candidate_limit_reached`。
 
-通过 `status` 的 `rounds` 查看本轮记录。`base_candidate_id` 是上一轮选中的源候选，首轮为 `null`。
+通过 `status` 的 `rounds` 查看本轮记录。`base_candidate_id` 记录目标探测启动时训练出最新策略的候选。
+固定 P0 探测期间它始终是 `null`。若用早期候选作为后续调整的起点，在 `scratch/` 中记下该编号。
 `candidates` 按候选编号列出 `description`、首次登记的 `proposal_request_id`、历次 `rollout_request_ids`。
 每个候选的 `source_request_id` 初始为 `null`，获得有效比较记录后指向最近一次使用本轮策略正常完成的源侧回放。
 
+### 修正源回放中报错的候选
+
+候选用本轮探测策略回放时出现执行错误，且此前没有有效比较记录，宿主会在回放响应顶层返回 `can_replace: true`。
+根据 `results.source.diagnostic` 和 `results.source.logs` 定位错误，从 `scratch/` 恢复报错候选的完整源码到 `source/`。
+保留原方案的物理设想，修正实现后指定旧编号登记。例如，若 `c000002` 在写入参数时传错了索引，可以运行：
+
+```bash
+python scripts/env.py propose --replace c000002 --description "保留原参数设定，修正写入参数时索引所在的设备"
+```
+
+成功响应的顶层 `candidate_id` 是修正版的新编号。按新编号保存源码副本，并用本轮探测策略回放它。
+修正版沿用原名额，其他候选的比较记录仍有效。若修正后的源码与本轮任一已登记版本（包括旧版本）相同，
+宿主返回 `candidate_conflict`。登记失败时，原编号仍可在 `status` 中查到。
+
+替换成功后，本轮 `candidates` 中的新版本通过 `replaces` 指向旧编号。
+`replaced_candidates` 中保留旧版本的回放记录，`failed_execution_request_id` 指向最近一次记录的本轮策略执行错误，
+`replaced_by` 指向接替它的编号。修正版再次报错时，根据新回放的 `can_replace` 决定是否继续修正。
+
 ## rollout：使用指定策略观察表现
 
-在 `awaiting_train` 用当前策略观察已登记的方案。将示例编号替换为 `propose` 返回的编号。
+在 `awaiting_train` 用本轮探测策略观察已登记的方案。将示例编号替换为本轮 `propose` 返回的编号。
 
 ```bash
 python scripts/env.py rollout --environments source --candidate-id c000002
 ```
 
-在 `awaiting_probe` 运行固定目标环境，每轮一次：
+当 `next_action` 为 `target_probe` 时，在固定目标环境探测一次：
 
 ```bash
 python scripts/env.py rollout --environments target
@@ -112,7 +135,7 @@ python scripts/env.py rollout --environments source target --policy-id default -
 ```
 
 - `--environments` 必填，可指定 source、target 或两侧，每侧最多出现一次。
-- `--candidate-id` 仅在 `awaiting_train` 的源侧单独回放中使用，此时必填。其他阶段省略。
+- `--candidate-id` 在 `awaiting_train` 单独回放源侧时必填，只接受当轮编号。包含目标探测的请求始终省略此参数。
 - `--policy-id` 默认为 `latest`，使用最新成功登记的策略；还未生成新策略时使用 P0。
   `default` 始终表示 P0；也可指定训练返回的策略编号，例如 `p000001`。
   参数接受策略标识，不接受模型文件路径。
@@ -121,7 +144,8 @@ python scripts/env.py rollout --environments source target --policy-id default -
   省略时，宿主为本次请求随机生成一个种子，并在响应顶层的 `seed` 中返回。
 
 初始策略和回合条目由宿主任务配置决定，新策略在本会话训练成功后登记。
-源侧可以用历史策略做对照。包含目标侧的请求须使用 `latest` 或当前策略的确切编号。
+`after_each_probe` 用最新策略探测，源侧可额外用历史策略作对照。`after_all_probes` 的目标探测
+和当轮候选比较均使用 P0。两种模式均可省略 `--policy-id` 让宿主选择本轮探测策略。
 
 `--policy-id` 指定本次回放使用的策略。任务适配器负责加载该策略所需的权重和配置。
 两侧都从固定 P0 的 `env.yaml` 恢复基础环境。按编号回放源侧时，每次加载该编号的固定快照。
@@ -195,26 +219,33 @@ python scripts/env.py rollout --environments source --candidate-id c000002 --pol
 
 ## train：从最新 checkpoint 续训一轮
 
-当本轮 `candidates` 的条目数达到 `source_candidates_per_round`，且每项的 `source_request_id`
-都有值时，可以选择最接近本轮目标探测现象的一套续训。命令中的编号和理由应来自实际比较。
+当 `next_action` 为 `train` 时，按本次会话的模式，从相应轮次的 `candidates` 中选择已有有效回放的编号。
+
+| 模式 | 可选编号及所用证据 |
+| --- | --- |
+| `after_each_probe` | 在本轮登记并用本轮策略完成回放的候选中，选最接近本轮目标探测的一套，从当前策略续训。 |
+| `after_all_probes` | 每轮均用 P0 比较完规定的候选。综合全部目标探测和源回放，从任意一轮选一套，从 P0 续训。 |
+
+例如，若最终选中首轮登记的 `c000002`，在统一续训模式中可直接使用原编号。命令中的编号和理由应替换为实际选择。
 
 ```bash
-python scripts/env.py train --candidate-id c000002 --reason "该方案在接触后的位移最接近本轮目标录像，其他方案的位移均偏大"
+python scripts/env.py train --candidate-id c000002 --reason "比较各轮录像后，该方案最接近目标中观察到的接触后位移"
 ```
 
-每轮都必须提供本轮的 `--candidate-id` 和非空的 `--reason`。新策略登记后，
-在本轮 `rounds` 条目的 `candidate_id` 和 `selection_reason` 中查看最终选择及理由。
+每次训练都要提供 `--candidate-id` 和非空的 `--reason`。新策略登记后，在执行训练的那一轮
+`rounds` 条目中查看 `candidate_id`、`candidate_round`（登记该候选的轮次，从 1 开始）、
+`source_request_id`（来源轮次中该候选的有效回放）和 `selection_reason`。
 
 - `--num-envs`：可选正整数；每次省略均使用默认值 4096，不继承上次命令的参数。
   手动指定时，并行环境数还需满足当前任务的训练要求，详见 `reference/README.md`。
-- 每轮固定新增 1000 iterations，每 100 iterations 保存 checkpoint；不提供
+- 每次训练固定新增 1000 iterations，每 100 iterations 保存 checkpoint；不提供
   `--iterations` 或保存间隔参数。
-- 训练在本轮候选的源环境中运行，始终从最新成功登记的 checkpoint 继续；不提供
+- 训练在选定候选的源环境中运行，从最新策略的 checkpoint 继续；不提供
   `--policy-id`、目标环境训练、rollout 的回合编号或种子参数。
 
-每轮使用提交时的 `training/` 快照。可以直接沿用现有配方，也可以先修改再提交。
-宿主按本轮物理候选创建源环境，调用训练入口，登记本轮最后的 checkpoint。策略依次为
-`default`（P0）→ `p000001`（P1）→ `p000002`（P2）→ …。
+每次训练使用提交时的 `training/` 快照。可以直接沿用现有配方，也可以先修改再提交。
+宿主按选定候选创建源环境，登记此次训练最后的 checkpoint。统一续训模式只生成 P1。
+逐轮续训模式从 P0 开始，每完成一次训练便登记一个新策略，依次为 P1、P2 等。
 新策略登记后进入 `awaiting_validation`，运行 `python scripts/env.py validate`。
 中间 checkpoint 保留在宿主，不单独分配可选策略编号。
 
@@ -257,7 +288,8 @@ python scripts/env.py validate
 整批完成并发布后，本轮的 `rounds` 条目会记录 `validation_request_id` 和 `validation` 汇总。
 即使全部回合都未成功，一次完整验收也可以正常推进阶段。若批次中断或汇总发布失败，查阅请求记录和会话状态。
 验收进程启动时，`validations_started` 和 `experiments_used.target` 各增加一次，探测配额保持原值。
-进入下一轮时，物理改动仍须依据新一轮目标探测。
+逐轮续训模式在中间轮验收后进入下一次目标探测。统一续训模式只验收最终训练出的 P1，
+验收完成后 `next_action` 为 `finish`。
 
 ## 源物理模块
 
@@ -367,7 +399,7 @@ python scripts/env.py finish
 目标探测进程启动时消耗一次探测配额，单侧目标探测与双侧探测的计数规则相同。
 准备或启动失败且目标进程尚未启动时，探测配额保留。已启动的目标探测失败会关闭会话，
 请求响应给出 `reason="target_probe_failed"`。双侧请求若只有源侧失败而目标探测成功，本轮仍进入
-`awaiting_train`。已用完探测配额时，本轮仍须完成续训和验收，提交时机看 `round_stage`。
+`awaiting_train`。已用完探测配额时，仍须完成最后一轮比较、训练和验收，提交时机看 `next_action`。
 
 rollout 的单次请求时限由宿主的 `session.execution_timeout_sec` 指定，
 包含准备、等待 GPU、所请求各侧的执行及反馈发布。双侧 rollout 共用

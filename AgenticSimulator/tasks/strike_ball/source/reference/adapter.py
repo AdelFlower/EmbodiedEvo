@@ -13,6 +13,8 @@ from AgenticSimulator.orchestrator.files import append_jsonl, write_json
 
 
 DEPLOYMENT_EPISODES = 100
+DEPTH_PREVIEW_NEAR_M = 1.0
+DEPTH_PREVIEW_FAR_M = 4.0
 
 
 class StrikeBallAdapter:
@@ -24,6 +26,7 @@ class StrikeBallAdapter:
         self.params_dir = Path(config.get("params_dir", self.checkpoint.parent / "params"))
         self.env_config_path = config.get("env_config_path")
         self.record_video = config.get("record_video", True)
+        self.rollout_num_envs = DEPLOYMENT_EPISODES if config.get("operation") == "validate" else 1
         self.env = None
         self.policy = None
 
@@ -87,7 +90,7 @@ class StrikeBallAdapter:
         import torch
         from .ppo_network import FrozenStrikeNetwork
 
-        cfg = self._env_config(num_envs=1)
+        cfg = self._env_config(num_envs=self.rollout_num_envs)
         bundle = torch.load(self.checkpoint, map_location="cpu", weights_only=True)
         if bundle.get("format") != "strike-ball-ppo-network-v1":
             raise ValueError("Expected a combined strike policy checkpoint")
@@ -120,41 +123,71 @@ class StrikeBallAdapter:
             "passed": env.passed[0].item(),
         }
 
-    def _video_frames(self):
+    def _video_frames(self, depth_reader):
+        import numpy as np
+
         env = self.env
         env.sim.render()
         wrist = env.scene["wrist_camera"]
         wrist.update(0.0, force_recompute=True)
-        return {
+        rgb = {
             "overview": env.render(recompute=True),
             "wrist": wrist.data.output["rgb"][0, ..., :3].cpu().numpy(),
         }
+        depth = np.asarray(depth_reader.get_data(), dtype=np.float32)
+        if depth.ndim == 3 and depth.shape[-1] == 1:
+            depth = depth[:, :, 0]
+        return rgb, depth
 
-    def _open_videos(self, output, stack):
+    def _open_recording(self, output, stack):
+        import numpy as np
+        import omni.replicator.core as rep
         from imageio_ffmpeg import write_frames
 
         env = self.env
-        # 首次 render 建立 RGB 采集器。在初态等待首帧时只渲染，不推进物理。
+        # 在全景 RGB 的同一个渲染输出上取深度，共用相机、像素网格和渲染时刻。
         env.render()
+        depth_reader = rep.AnnotatorRegistry.get_annotator("distance_to_image_plane", device="cpu")
+        depth_reader.attach([env._render_product])
+        stack.callback(depth_reader.detach)
         for _ in range(32):
-            frames = self._video_frames()
-            if all(frame.any() for frame in frames.values()):
+            rgb, depth = self._video_frames(depth_reader)
+            if (all(frame.any() for frame in rgb.values()) and depth.shape == rgb["overview"].shape[:2]
+                    and (np.isfinite(depth) & (depth > 0)).any()):
                 break
         else:
-            missing = ", ".join(name for name, frame in frames.items() if not frame.any())
-            raise RuntimeError(f"No initial RGB frame from camera(s): {missing}")
+            raise RuntimeError("Missing initial RGB or aligned overview depth after camera warmup")
+        overview_shape = rgb["overview"].shape[:2]
         videos = {}
-        for name, frame in frames.items():
+        for name, frame in {**rgb, "overview_depth": depth}.items():
             height, width = frame.shape[:2]
             video = write_frames(
                 str(output / f"{name}.mp4"), (width, height), fps=1 / env.step_dt,
+                pix_fmt_in="gray" if name == "overview_depth" else "rgb24",
                 codec="libx264", macro_block_size=1, output_params=["-movflags", "+faststart"],
             )
             stack.callback(video.close)
             video.send(None)
-            video.send(frame.tobytes())
             videos[name] = video
-        return videos
+
+        def write_frame(step, rgb, depth):
+            if depth.shape != overview_shape or rgb["overview"].shape[:2] != overview_shape:
+                raise RuntimeError(f"Overview depth dimensions differ from RGB at step {step}")
+            valid = np.isfinite(depth) & (depth > 0)
+            # 源侧和目标侧共用灰度范围，便于逐帧比较可见表面的前后关系。
+            scale = (DEPTH_PREVIEW_FAR_M - np.clip(depth, DEPTH_PREVIEW_NEAR_M, DEPTH_PREVIEW_FAR_M))
+            scale /= DEPTH_PREVIEW_FAR_M - DEPTH_PREVIEW_NEAR_M
+            preview = np.where(valid, 32 + 223 * scale, 0).astype(np.uint8)
+            for name, frame in rgb.items():
+                videos[name].send(frame.tobytes())
+            videos["overview_depth"].send(preview.tobytes())
+
+        write_frame(0, rgb, depth)
+
+        def record_step(step):
+            write_frame(step, *self._video_frames(depth_reader))
+
+        return record_step
 
     def rollout(self, episode: dict, output_dir: str | Path) -> dict:
         """用请求种子跑一个完整回合，输出重置前的轨迹、录像和原生穿孔结果。"""
@@ -177,14 +210,19 @@ class StrikeBallAdapter:
                 trajectory.flush()
 
             record({"step": 0, "state": self._state()})
-            videos = {}
+            record_step = None
+            frames_written = 0
             if self.record_video:
-                videos = self._open_videos(output, stack)
-                artifacts["videos"] = {name: f"{name}.mp4" for name in videos}
+                record_step = self._open_recording(output, stack)
+                frames_written = 1  # 三路录像的初态帧已写入。
+                artifacts["videos"] = {
+                    name: f"{name}.mp4" for name in ("overview", "wrist", "overview_depth")
+                }
 
             compute_reward = env.reward_manager.compute
 
             def record_before_reset(dt):
+                nonlocal frames_written
                 rewards = compute_reward(dt)
                 # 此时动作已经执行，原生环境还没有清除最后一步的击球状态。
                 record({
@@ -195,9 +233,9 @@ class StrikeBallAdapter:
                     "reward": rewards[0].item(),
                     "state": self._state(),
                 })
-                if videos:
-                    for name, frame in self._video_frames().items():
-                        videos[name].send(frame.tobytes())
+                if record_step is not None:
+                    record_step(step)
+                    frames_written += 1
                 return rewards
 
             env.reward_manager.compute = record_before_reset
@@ -211,6 +249,8 @@ class StrikeBallAdapter:
                     break
             else:
                 raise RuntimeError("Strike episode reached its horizon without a native termination")
+            if self.record_video and frames_written != step + 1:
+                raise RuntimeError(f"Expected a synchronized camera frame for steps 0 through {step}")
 
         error = shot["crossing_error"][0].item()
         result = {
@@ -236,28 +276,35 @@ class StrikeBallAdapter:
 
         if self.policy is None:
             raise RuntimeError("Call open() before validate_deployment()")
+        env = self.env
+        if env.num_envs != DEPLOYMENT_EPISODES:
+            raise RuntimeError(f"Deployment validation requires {DEPLOYMENT_EPISODES} environments")
         output = Path(output_dir)
         output.mkdir(parents=True, exist_ok=False)
-        successes = 0
-        env = self.env
+        batch_seed = episode["seed"]
         with torch.inference_mode():
-            for index in range(DEPLOYMENT_EPISODES):
-                # 从宿主给出的起始种子派生不同的回合种子，便于复查本批初态。
-                seed = (episode["seed"] + index) % (2**31)
-                observations, _ = env.reset(seed=seed)
-                for _ in range(env.max_episode_length):
-                    action = self.policy(observations["policy"])
-                    observations, _, terminated, truncated, extras = env.step(action)
-                    if (terminated | truncated)[0].item():
-                        passed = extras["shot"]["passed"][0].item()
-                        break
-                else:
-                    raise RuntimeError("Strike episode reached its horizon without a native termination")
-                append_jsonl(output / "episodes.jsonl", {
-                    "episode_number": index + 1, "seed": seed, "passed": passed,
-                })
-                successes += int(passed)
+            observations, _ = env.reset(seed=batch_seed)
+            # 击球任务只有统一的回合截止步。每个环境只统计首次结束的那一拍。
+            for step in range(1, env.max_episode_length + 1):
+                action = self.policy(observations["policy"])
+                observations, _, terminated, truncated, extras = env.step(action)
+                done = terminated | truncated
+                if step < env.max_episode_length and done.any().item():
+                    raise RuntimeError("Strike episode ended before its deadline")
+            if not done.all().item():
+                raise RuntimeError("Incomplete strike validation batch at the episode deadline")
+            passed = extras["shot"]["passed"]
+            if passed.shape != (DEPLOYMENT_EPISODES,):
+                raise RuntimeError("Expected one passage result per validation environment")
+            outcomes = passed.tolist()
 
+        for index, success in enumerate(outcomes):
+            append_jsonl(output / "episodes.jsonl", {
+                "episode_number": index + 1, "env_index": index,
+                "batch_seed": batch_seed, "passed": success,
+            })
+
+        successes = sum(outcomes)
         result = {
             "episodes_completed": DEPLOYMENT_EPISODES,
             "successes": successes,

@@ -16,12 +16,13 @@ Session.handle() 校验并分发 → executor.execute() 执行具体实验。
 分别记录。请求被接收时分配编号，每侧进程启动时计数。目标探测在启动时占用一次配额。
 train 只涉及 source，每次固定续训 1000 iterations，默认使用 4096 个并行环境。
 rollout 使用配置中的请求时限；train 和整批 validate 等待完成或报错返回。
-会话执行 target_probe_count 轮，每轮依次完成目标探测、固定源候选的登记与比较、续训和新策略验收。
+会话执行 target_probe_count 轮目标探测和候选比较。按 training_schedule 逐轮续训验收，
+或在所有轮次都完成 P0 探测和比较后选择一个候选续训验收。
 
 阅读时可以先记住几个词：
 - source 是 Agent 可修改的源仿真器，target 是用于对照的目标环境。
 - rollout 是按指定 policy（控制策略）运行实验。
-- propose 归档一套源物理。全部候选用本轮策略完成源回放后，train 才接受其中一个编号。
+- propose 归档一套源物理。train 按配置从本轮或整场会话的已比较候选中选择一个编号。
 - executor 是实际运行实验的对象，本文件通过约定的接口调用它。
 - 回调是“传给另一段代码、由它在约定时机调用的函数”，例如 on_start。
 - “落盘”就是把当前信息写进文件，避免信息只留在进程内存里。
@@ -43,7 +44,8 @@ import traceback
 from pathlib import Path
 from typing import Callable, Protocol
 
-from .candidates import CandidateLimitReached, CandidateStore
+from .candidates import CandidateConflict, CandidateLimitReached, CandidateStore
+from .config import training_schedule
 from .files import append_jsonl, write_json
 from .session_client import receive, send
 
@@ -173,6 +175,7 @@ class Session:
         self.used = {"source": 0, "target": 0}
         self.target_probe_count = settings["target_probe_count"]
         self.source_candidates_per_round = settings["source_candidates_per_round"]
+        self.training_schedule = training_schedule(settings)
         self.round_stage = "awaiting_probe"
         self.rounds = []
         self.validations_started = 0
@@ -194,6 +197,25 @@ class Session:
         # 启动即落盘，使还未收到任何请求的会话也有状态记录。
         self.save()
 
+    def next_action(self) -> str | None:
+        """返回可以推进会话的动作。比较完成后仍允许额外的源侧回放。"""
+        if self.closed:
+            return None
+        if self.round_stage == "awaiting_train":
+            candidates = self.rounds[-1]["candidates"]
+            if len(candidates) != self.source_candidates_per_round or any(
+                item["source_request_id"] is None for item in candidates.values()
+            ):
+                return "compare_candidates"
+            if self.training_schedule == "after_all_probes" and len(self.rounds) < self.target_probe_count:
+                return "target_probe"
+            return "train"
+        return {
+            "awaiting_probe": "target_probe",
+            "awaiting_validation": "validate",
+            "ready_to_finish": "finish",
+        }.get(self.round_stage)
+
     def status(self) -> dict:
         """返回可序列化的状态快照，不执行实验，也不消耗预算。"""
         probes_used = len(self.rounds)
@@ -204,6 +226,8 @@ class Session:
             "closed": self.closed,
             "reason": self.reason,
             "round_stage": self.round_stage,
+            "training_schedule": self.training_schedule,
+            "next_action": self.next_action(),
             "round_number": probes_used + 1 if self.round_stage == "awaiting_probe" else probes_used,
             "target_probe_count": self.target_probe_count,
             "source_candidates_per_round": self.source_candidates_per_round,
@@ -258,7 +282,19 @@ class Session:
             description = request.get("description")
             if not isinstance(description, str) or not description.strip():
                 raise RequestError("propose requires a nonempty description")
-            return self._execute({"op": op, "description": description.strip()}, [])
+            payload = {"op": op, "description": description.strip()}
+            if "replace" in request:
+                replace = request["replace"]
+                candidates = self.rounds[-1]["candidates"]
+                if not isinstance(replace, str) or replace not in candidates:
+                    raise RequestError("replace must name an active candidate from this round")
+                candidate = candidates[replace]
+                if candidate["source_request_id"] is not None:
+                    raise RequestError("A candidate with a valid comparison cannot be replaced")
+                if candidate["failed_execution_request_id"] is None:
+                    raise RequestError("Replacement requires a source execution error with this round's probe policy")
+                payload["replace"] = replace
+            return self._execute(payload, [])
 
         if op == "rollout":
             return self.handle_rollout(request)
@@ -298,12 +334,17 @@ class Session:
         if not isinstance(policy_id, str) or not policy_id:
             raise RequestError("policy_id must be a nonempty string")
 
-        if "target" in environments:
-            self.require_round_stage("awaiting_probe")
-            latest = self.executor.training_state["latest_policy_id"]
-            if policy_id not in ("latest", latest):
-                raise RequestError(f"Target probe must use the current policy {latest}")
-            policy_id = latest
+        target_probe = "target" in environments
+        if target_probe:
+            if self.next_action() != "target_probe":
+                raise RequestError("Target probe is not available; check status.next_action")
+            probe_policy = (
+                "default" if self.training_schedule == "after_all_probes"
+                else self.executor.training_state["latest_policy_id"]
+            )
+            if policy_id not in ("latest", probe_policy):
+                raise RequestError(f"Target probe must use policy {probe_policy}")
+            policy_id = probe_policy
 
         # 每次请求只确定一次种子，交给执行器用于源、目标两侧。
         # 不使用负数，避免模拟器将其解释为再次随机生成种子。
@@ -325,33 +366,44 @@ class Session:
             "seed": seed,
         }
 
-        if self.round_stage == "awaiting_train":
+        if self.round_stage == "awaiting_train" and not target_probe:
             candidate_id = request.get("candidate_id")
             if not isinstance(candidate_id, str) or candidate_id not in self.rounds[-1]["candidates"]:
                 raise RequestError("Source rollout requires a candidate_id registered in this round")
             payload["candidate_id"] = candidate_id
             if policy_id == "latest":
                 payload["policy_id"] = self.rounds[-1]["probe_policy_id"]
+            elif self.training_schedule == "after_all_probes" and policy_id != "default":
+                raise RequestError("Candidate comparison must use the initial policy default")
         elif "candidate_id" in request:
             raise RequestError("Candidate comparison requires awaiting_train and a source-only rollout")
 
         return self._execute(payload, environments)
 
     def handle_train(self, request: dict) -> dict:
-        """在本轮选定的源候选上从最新策略续训。"""
+        """按训练时机检查候选的可选范围，保留候选所属轮次。"""
         self.require_round_stage("awaiting_train")
         candidate_id = request.get("candidate_id")
-        candidates = self.rounds[-1]["candidates"]
-        if len(candidates) != self.source_candidates_per_round:
-            raise RequestError(f"Register all {self.source_candidates_per_round} candidates before training")
-        missing = [key for key, item in candidates.items() if not item["source_request_id"]]
-        if missing:
-            raise RequestError("Complete a source rollout with the current policy for: " + ", ".join(missing))
-        if not isinstance(candidate_id, str) or candidate_id not in candidates:
+        action = self.next_action()
+        if action == "compare_candidates":
+            raise RequestError("Register every required candidate and complete a source rollout for each")
+        if action != "train":
+            raise RequestError("Complete all target probes and candidate comparisons before training")
+        if not isinstance(candidate_id, str):
+            raise RequestError("candidate_id must be a string")
+        candidate_round = len(self.rounds)
+        if self.training_schedule == "after_all_probes":
+            for number, record in enumerate(self.rounds, start=1):
+                if candidate_id in record["candidates"]:
+                    candidate_round = number
+                    break
+            else:
+                raise RequestError("Choose a candidate registered in this session")
+        elif candidate_id not in self.rounds[-1]["candidates"]:
             raise RequestError("Choose a candidate registered in this round")
         reason = request.get("reason")
         if not isinstance(reason, str) or not reason.strip():
-            raise RequestError("Explain why the selected candidate best reproduces this round's target probe")
+            raise RequestError("Explain why the selected candidate best reproduces the target observations")
 
         num_envs = request.get("num_envs", DEFAULT_TRAINING_NUM_ENVS)
         if type(num_envs) is not int or num_envs < 1:
@@ -362,8 +414,9 @@ class Session:
             "op": "train",
             "environments": ["source"],
             "candidate_id": candidate_id,
+            "candidate_round": candidate_round,
             "reason": reason.strip(),
-            "policy_id": "latest",
+            "policy_id": self.rounds[-1]["probe_policy_id"],
             "iterations": TRAINING_ITERATIONS,
             "num_envs": num_envs,
         }
@@ -400,25 +453,44 @@ class Session:
             # 双侧请求里的源候选用于基线对照。
             return
         if op == "propose" and response.get("ok"):
-            self.rounds[-1]["candidates"].setdefault(response["candidate_id"], {
+            record = self.rounds[-1]
+            candidates = record["candidates"]
+            new_id = response["candidate_id"]
+            if new_id in candidates:
+                return
+            candidates[new_id] = {
                 "description": request["description"],
                 "proposal_request_id": request_id,
                 "rollout_request_ids": [],
                 "source_request_id": None,
-            })
+                "failed_execution_request_id": None,
+            }
+            if "replace" in request:
+                old_id = request["replace"]
+                old = candidates.pop(old_id)
+                old["replaced_by"] = new_id
+                record["replaced_candidates"][old_id] = old
+                candidates[new_id]["replaces"] = old_id
         elif op == "rollout" and self.round_stage == "awaiting_train":
             candidate = self.rounds[-1]["candidates"][request["candidate_id"]]
             candidate["rollout_request_ids"].append(request_id)
             source = results.get("source", {})
+            matches_request = (
+                "source" in started
+                and source.get("candidate_id") == request["candidate_id"]
+                and source.get("policy_id") == request["policy_id"]
+            )
+            comparison_policy = request["policy_id"] == self.rounds[-1]["probe_policy_id"]
             if response.get("ok"):
-                if (
-                    "source" not in started or not source.get("ok")
-                    or source.get("candidate_id") != request["candidate_id"]
-                    or source.get("policy_id") != request["policy_id"]
-                ):
+                if not matches_request or not source.get("ok"):
                     response.update(ok=False, error="invalid_candidate_rollout_result")
-                elif source["policy_id"] == self.rounds[-1]["probe_policy_id"]:
+                elif comparison_policy:
                     candidate["source_request_id"] = request_id
+            elif matches_request and comparison_policy and source.get("ok") is False:
+                diagnostic = source.get("diagnostic")
+                if isinstance(diagnostic, dict) and diagnostic.get("stage") == "execution":
+                    candidate["failed_execution_request_id"] = request_id
+                    response["can_replace"] = candidate["source_request_id"] is None
         elif op == "train":
             training = self.executor.training_state
             policy_id = training["latest_policy_id"]
@@ -426,8 +498,11 @@ class Session:
             # 登记发生在训练反馈发布前，即使后续发布失败，也要验收已登记的策略。
             if policy.get("request_id") == request_id:
                 candidate = policy["candidate_id"]
+                candidate_round = request["candidate_round"]
+                evidence = self.rounds[candidate_round - 1]["candidates"][candidate]
                 self.rounds[-1].update(
-                    source_request_id=self.rounds[-1]["candidates"][candidate]["source_request_id"],
+                    candidate_round=candidate_round,
+                    source_request_id=evidence["source_request_id"],
                     selection_reason=request["reason"],
                     candidate_id=candidate, train_request_id=request_id, policy_id=policy_id,
                 )
@@ -472,7 +547,7 @@ class Session:
         # 公开探测种子；验收种子只写入宿主私有请求记录。
         request_details = {
             key: request[key]
-            for key in ("op", "candidate_id", "iterations", "num_envs")
+            for key in ("op", "candidate_id", "replace", "iterations", "num_envs")
             if key in request
         }
         if request["op"] == "rollout":
@@ -523,6 +598,7 @@ class Session:
                         "probe_policy_id": request["policy_id"],
                         "base_candidate_id": self.executor.training_state["candidate_id"],
                         "candidates": {},
+                        "replaced_candidates": {},
                     })
                     self.round_stage = "probing"
 
@@ -555,10 +631,13 @@ class Session:
 
         try:
             if request["op"] == "propose":
+                record = self.rounds[-1]
                 response["candidate_id"] = self.executor.candidates.capture_proposal(
                     self.workspace / "source", request_id=request_id,
-                    round_candidate_ids=self.rounds[-1]["candidates"].keys(),
+                    round_candidate_ids=record["candidates"].keys(),
                     limit=self.source_candidates_per_round,
+                    replace=request.get("replace"),
+                    replaced_candidate_ids=record["replaced_candidates"].keys(),
                 )
                 outcome = {"ok": True, "results": {}}
             else:
@@ -590,6 +669,8 @@ class Session:
 
         except CandidateLimitReached as exc:
             response.update(ok=False, error="candidate_limit_reached", diagnostic=str(exc))
+        except CandidateConflict as exc:
+            response.update(ok=False, error="candidate_conflict", diagnostic=str(exc))
         except Exception:
             # 此处处理执行器自身异常或返回值违反接口约定的情况。
             # 预期的实验失败应由执行器返回结构化结果，源侧代码诊断随结果返回。

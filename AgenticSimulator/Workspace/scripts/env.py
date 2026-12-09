@@ -59,21 +59,26 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="command", required=True)
     sub.add_parser(
-        "status", help="查询当前轮次、阶段、剩余探测次数和各轮验收结果",
+        "status", help="查询训练模式、下一步动作、探测进度和验收结果",
         description=(
-            "round_stage 给出当前阶段，target_probes_remaining 是剩余目标探测次数。"
+            "training_schedule 给出训练模式，next_action 指示下一步可推进会话的动作。"
+            "target_probes_remaining 是剩余目标探测次数。"
             "source_candidates_per_round 给出每轮须比较的方案数。rounds 记录候选、回放、选择理由和验收汇总。"
         ),
     )
 
     propose = sub.add_parser("propose", help="在本轮目标探测后登记工作区 source/ 的固定版本")
-    propose.add_argument("--description", required=True, help="说明这套方案相对于本轮基线的具体改动")
+    propose.add_argument("--description", required=True, help="说明方案相对于本轮基线的改动，或本次修正的实现错误")
+    propose.add_argument(
+        "--replace", metavar="CANDIDATE_ID",
+        help="源回放返回 can_replace=true 时，指定报错的候选编号，沿用其名额登记修正版",
+    )
 
     rollout = sub.add_parser(
         "rollout", help="用指定策略回放源环境或探测固定目标环境",
         description=(
             "在 awaiting_train 阶段，单独回放 source 时须指定本轮已登记候选，次数不限。"
-            "在 awaiting_probe 阶段用当前策略做目标探测，可同时回放工作区的源侧基线。"
+            "next_action 为 target_probe 时可做目标探测，可同时回放工作区的源侧基线。"
         ),
     )
     rollout.add_argument(
@@ -85,7 +90,7 @@ def main(argv=None):
     )
     rollout.add_argument(
         "--policy-id", default="latest",
-        help="默认 latest 表示当前策略。源侧也可用历史编号或初始策略 default；目标探测须使用当前策略",
+        help="默认 latest。统一续训模式用 P0（default）探测和比较候选，逐轮续训模式用本轮策略",
     )
     rollout.add_argument("--episode-id", type=int, default=0, help="宿主配置中的回合编号，从 0 开始")
     rollout.add_argument(
@@ -94,7 +99,7 @@ def main(argv=None):
     )
 
     train = sub.add_parser(
-        "train", help="在本轮源环境候选上从最新 checkpoint 续训一轮",
+        "train", help="在 next_action 为 train 时选定一个源候选续训",
         description=(
             "使用 training/ 中的配方续训，可沿用原配方或按需修改。"
             "每次从最新 checkpoint 续训 1000 次迭代，每 100 次迭代保存 checkpoint。"
@@ -103,9 +108,9 @@ def main(argv=None):
     )
     train.add_argument(
         "--candidate-id", required=True,
-        help="本轮所有方案均用当前策略完成源侧回放后，选定的候选编号",
+        help="逐轮续训选当轮编号，统一续训可选任意一轮已完成比较的编号",
     )
-    train.add_argument("--reason", required=True, help="说明所选方案为何最接近本轮目标探测现象")
+    train.add_argument("--reason", required=True, help="根据目标探测和源回放说明选择理由，统一续训时综合各轮证据")
     train.add_argument(
         "--num-envs", type=int,
         help="并行环境数量；省略时使用宿主默认值 4096",
@@ -126,6 +131,8 @@ def main(argv=None):
     payload = {"op": args.command}
     if args.command == "propose":
         payload["description"] = args.description
+        if args.replace is not None:
+            payload["replace"] = args.replace
     elif args.command == "rollout":
         payload.update(
             environments=args.environments,

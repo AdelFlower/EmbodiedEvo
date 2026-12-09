@@ -73,7 +73,7 @@ def run_job(job: dict) -> dict:
     try:
         from isaaclab.app import AppLauncher
 
-        config = dict(job["adapter_config"])
+        config = {**job["adapter_config"], "operation": job["op"]}
         launcher = AppLauncher(
             headless=True,
             enable_cameras=config.get("record_video", True),

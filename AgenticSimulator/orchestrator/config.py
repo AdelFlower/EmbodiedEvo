@@ -10,6 +10,7 @@
 可以把本文件看成“配置检查站”：读取配置 → 补齐可选项 → 检查格式 →
 把框架需要的路径变成绝对路径。这里只检查配置，不启动容器或模拟器。
 每个任务在 session 中指定目标探测轮数和每轮需要比较的源候选数。
+training_schedule 决定逐轮续训还是完成所有探测后统一续训，默认逐轮续训。
 """
 
 from __future__ import annotations
@@ -24,6 +25,13 @@ except ModuleNotFoundError:
     import tomli as tomllib  # Python 3.10 使用 tomli 依赖。
 
 from .launch_agent import AGENT_NETWORK
+
+
+def training_schedule(session: dict) -> str:
+    schedule = session.get("training_schedule", "after_each_probe")
+    if schedule not in ("after_each_probe", "after_all_probes"):
+        raise ValueError("session.training_schedule must be after_each_probe or after_all_probes")
+    return schedule
 
 
 def _object(value, name: str) -> dict:
@@ -158,6 +166,7 @@ def load_config(path: str | Path) -> dict:
         count = session.get(name)
         if type(count) is not int or count <= 0:
             raise ValueError(f"session.{name} is required and must be a positive integer")
+    session["training_schedule"] = training_schedule(session)
 
     # 实验设置直接内嵌在 task.toml，不再读取第二份配置文件。
     experiment = _object(cfg.get("experiment"), "experiment")

@@ -37,20 +37,28 @@ private results and GPU access outside the agent container.
   observation conventions, control periods and raw feedback. Use `[experiment.target_feedback]`
   for target probe feedback and `[experiment.target_feedback.validation]` for deployment
   validation feedback. Publish only the fields and artifacts declared for that operation.
-- Complete the number of rounds specified by `session.target_probe_count`. Begin each round
-  with one fresh target probe using the current policy. Use its public feedback to design
-  `session.source_candidates_per_round` distinct source physics candidates from the same
-  baseline. Use the initial source in the first round and the previous round's selected source thereafter.
-- Register each candidate once with `propose`. Use the current policy to complete at least one
-  source-only rollout per registered candidate. Each candidate's physics stays fixed across
-  unlimited rollouts by ID. Compare the observed behaviors with the target probe, record why
-  the selected candidate comes closest, and continue training once on that candidate.
+- Complete all `session.target_probe_count` rounds. Begin each round with one fresh target
+  probe. Use its public feedback to design `session.source_candidates_per_round` distinct
+  source physics candidates from a common baseline for that round. Start the first round
+  from the initial source.
+- Register each candidate once with `propose`. Complete at least one source-only rollout per
+  candidate with that round's probe policy. Each candidate's physics stays fixed across
+  unlimited rollouts by ID. Use `status.next_action` to determine when to probe or train.
+- Follow `session.training_schedule` when choosing a policy and a training candidate.
+  - With `after_each_probe`, probe with the latest policy, compare the current round's
+    candidates, choose one and train on it. Validate the new policy and use the selected
+    source as the next round's baseline.
+  - With `after_all_probes`, use P0 for every target probe and candidate comparison. Later
+    rounds may build on earlier candidates. Once all comparisons are complete, use the
+    evidence from all rounds to select one candidate from any round, train once from P0
+    and validate the resulting P1.
 - Validate each newly trained policy in the fixed target environment. The task adapter runs
   the batch and determines episode success. Submit the final policy and its source candidate
   when the last validation completes and the session reaches `ready_to_finish`.
 - Record each simulation process when it starts. A target probe uses one probe slot, including
   when it subsequently fails. Count deployment validation batches separately from target probes.
-- Keep the record of which source candidate produced each policy. Preserve failed attempts
+- Record the selected candidate, its registration round (`candidate_round`) and the evidence
+  supporting the choice for each trained policy. Preserve failed attempts
   and their evidence. Record a rerun separately only when evidence confirms an infrastructure
   failure. A timeout, crash or missing report alone is insufficient evidence.
 
