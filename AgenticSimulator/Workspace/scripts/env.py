@@ -102,7 +102,8 @@ def main(argv=None):
         "train", help="在 next_action 为 train 时选定一个源候选续训",
         description=(
             "使用 training/ 中的配方续训，可沿用原配方或按需修改。"
-            "每次从最新 checkpoint 续训 1000 次迭代，每 100 次迭代保存 checkpoint。"
+            "从最新 checkpoint 续训，每 100 次迭代保存一次。"
+            "运行 python scripts/env.py status 查看本次续训预算 training_iterations_per_request。"
             "新策略登记后调用 validate 进行部署验收。"
         ),
     )

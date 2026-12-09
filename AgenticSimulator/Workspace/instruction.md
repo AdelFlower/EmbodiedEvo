@@ -66,8 +66,9 @@ python scripts/env.py rollout --environments source target --policy-id default
 
    用选中的编号和实际观察理由提交训练，例如
    `python scripts/env.py train --candidate-id c000002 --reason "该方案的接触后位移最接近目标记录"`。
-   每次训练新增 1000 次迭代，每 100 次保存一次，默认使用 4096 个并行环境。可以沿用 `training/`
-   中的配方，也可在反馈支持时调整训练奖励、课程或训练代码，记录改动依据。
+   从 `status` 返回的 `training_iterations_per_request` 查看每次续训的总迭代数，默认使用 4096 个并行环境。
+   可以沿用 `training/` 中的配方，也可根据反馈调整奖励、课程或训练代码并记录依据。训练配方按宿主传入的
+   `iterations` 完成本轮续训，每 100 次迭代保存一次 checkpoint。
 5. **验收新策略。** 当 `next_action` 为 `validate`，运行 `python scripts/env.py validate`，记录
    `results.target` 中的策略编号和整批验收成绩。若验收后 `next_action` 为 `target_probe`，将所选源码
    从 `scratch/` 恢复到 `source/` 作为新基线，用刚验收的策略重新探测。若为 `finish`，提交最终配对。

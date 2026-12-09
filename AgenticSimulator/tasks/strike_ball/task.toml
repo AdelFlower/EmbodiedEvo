@@ -29,6 +29,8 @@ training_schedule = "after_all_probes"
 target_probe_count = 4
 # 每轮必须比较的源物理方案数。对同一方案重复回放仍只算一套。
 source_candidates_per_round = 3
+# 每次源侧续训的总迭代数，两个修正阶段共用这份预算。
+training_iterations_per_request = 500
 
 [experiment]
 adapter = "AgenticSimulator.tasks.strike_ball.adapter:StrikeBallAdapter"

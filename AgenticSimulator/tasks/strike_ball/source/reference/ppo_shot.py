@@ -23,34 +23,33 @@ class ShotPPO:
     def __init__(self, device, action_dim, *, actor=None):
         self.actor = JointAdjustment(action_dim).to(device) if actor is None else actor
         self.critic = nn.Sequential(nn.Linear(2, 64), nn.Tanh(), nn.Linear(64, 1)).to(device)
-        self.select_actor_parameters()
+        self.actor_optimizers = {}
+        self.select_actor_parameters("joint")
         self.critic_optimizer = torch.optim.Adam(self.critic.parameters(), lr=0.002)
 
-    def select_actor_parameters(self):
-        """Use the same trainable branch when entering a stage or restoring it."""
-        if self.actor.outcome_adjustments:
-            branch = self.actor.outcome_adjustments[-1].policy
+    def select_actor_parameters(self, stage):
+        """Keep both corrections in the action and update only the selected one."""
+        if stage == "outcome":
+            branch = self.actor.outcome_adjustments[0].policy
             lr = 0.0004
-        elif self.actor.fine is not None:
-            branch = self.actor.fine
-            lr = 0.0002
-        else:
+        elif stage == "joint":
             branch = self.actor.net
             lr = 0.001
+        else:
+            raise ValueError(f"Unknown strike training stage: {stage}")
         self.actor.requires_grad_(False)
         branch.requires_grad_(True)
-        self.actor_optimizer = torch.optim.Adam(branch.parameters(), lr=lr)
-
-    def refine(self):
-        self.actor.enable_fine()
-        self.select_actor_parameters()
+        if stage not in self.actor_optimizers:
+            self.actor_optimizers[stage] = torch.optim.Adam(branch.parameters(), lr=lr)
+        self.stage = stage
+        self.actor_optimizer = self.actor_optimizers[stage]
 
     def update(self, start, action, old, reward, sigma, group):
         with torch.no_grad():
             scores = reward.view(-1, group)
             peers = ((scores.sum(1, keepdim=True) - scores) / (group - 1)).flatten()
             advantage = reward - 0.98 * peers - 0.02 * self.critic(start).flatten()
-            if self.actor.fine is not None or len(self.actor.outcome_adjustments):
+            if self.stage == "outcome":
                 # Estimate local variation from the other actions at the same start.
                 second = ((scores.square().sum(1, keepdim=True) - scores.square()) / (group - 1)).flatten()
                 spread = (second - peers.square()).clamp_min(0.03**2).sqrt()
@@ -134,8 +133,8 @@ def train_shots(env, base, args, log_dir, *, checkpoint=None):
     """Run args.native_updates additional updates in the supplied, already reset environment.
 
     Standalone training supplies its warmup actor. For continuation, pass base=None
-    and a shot checkpoint to restore the full swing and the active PPO branch.
-    Stage boundaries use cumulative updates. Save intervals use updates in this round.
+    and a shot checkpoint to restore the full swing and its corrections. Each call
+    starts with joint correction, then trains the outcome policy after outcome_after updates.
     """
     native = env.unwrapped
     use_env_rewards = bool(native.reward_manager.active_terms)
@@ -145,7 +144,11 @@ def train_shots(env, base, args, log_dir, *, checkpoint=None):
     if n < group or n % group or args.native_updates < 1:
         raise ValueError("Shot PPO needs a positive multiple of 32 environments and at least one update")
     start_update = 0
-    last_outcome_stage = None
+    joint_updates = args.outcome_after
+    if type(joint_updates) is not int or joint_updates < 1:
+        raise ValueError("outcome_after must be a positive number of joint adjustment updates")
+    if checkpoint is not None and joint_updates >= args.native_updates:
+        raise ValueError("Continuation must reserve updates for both the joint and outcome stages")
     training_state = {}
     if checkpoint is None:
         scales = torch.tensor([0.035] * 6 + [0.10] * 6 + ([0.035] if args.align_contact else []), device=device)
@@ -158,10 +161,12 @@ def train_shots(env, base, args, log_dir, *, checkpoint=None):
         bundle = torch.load(checkpoint, map_location="cpu", weights_only=True)
         if bundle.get("format") != "strike-ball-ppo-network-v1" or "adjustment" not in bundle:
             raise ValueError("Shot PPO continuation requires a combined strike checkpoint with joint adjustments")
+        if bundle.get("outcome_adjustments", 0) > 1 or bundle.get("fine_adjustment", False):
+            raise ValueError("Continuation expects a joint adjustment and at most one outcome head")
         policy = FrozenStrikeNetwork(bundle, device)
         if policy.actor.feedback is not None or policy.adjustment_basis != "joint-gain":
             raise ValueError("Expected the open-loop joint-gain policy produced by train_shots")
-        base = policy.actor.requires_grad_(False)
+        base = policy.actor
         scales = policy.adjustment_scale
         half_range = bundle["ball_half_range"]
         joint_scale = policy.joint_scale
@@ -174,22 +179,19 @@ def train_shots(env, base, args, log_dir, *, checkpoint=None):
         if "training_state" in bundle:
             training_state = bundle["training_state"]
             learner.critic.load_state_dict(training_state["critic"])
-            learner.actor_optimizer.load_state_dict(training_state["actor_optimizer"])
             learner.critic_optimizer.load_state_dict(training_state["critic_optimizer"])
-            last_outcome_stage = training_state["last_outcome_stage"]
+            states = training_state.get("actor_optimizers")
+            if states is None:
+                # Older single-head checkpoints stored only the last active optimizer.
+                stage = "outcome" if learner.actor.outcome_adjustments else "joint"
+                states = {stage: training_state["actor_optimizer"]}
+            for stage, state in states.items():
+                learner.select_actor_parameters(stage)
+                learner.actor_optimizer.load_state_dict(state)
+            learner.select_actor_parameters("joint")
         else:
-            # Original P0 exports have the policy and update count only. Recover the
-            # exploration schedule from the recipe when its past stages match P0.
-            num_heads = len(learner.actor.outcome_adjustments)
-            if num_heads:
-                past_stages = [stage for stage in args.outcome_after if stage < start_update]
-                if len(past_stages) == num_heads:
-                    last_outcome_stage = past_stages[-1]
-                else:
-                    last_outcome_stage = start_update
-                    print(f"Restarting outcome exploration schedule at update {start_update}", flush=True)
             print(f"Restored policy at update {start_update}; initializing critic and PPO optimizers", flush=True)
-    base.eval()
+    base.requires_grad_(False).eval()
     stop_pass_rate = args.stop_pass_rate if checkpoint is None else 0.
     target_substep = training_state.get("target_substep")
     target_distance = training_state.get("target_distance")
@@ -221,9 +223,8 @@ def train_shots(env, base, args, log_dir, *, checkpoint=None):
             "round_updates": update - start_update,
             "training_state": {
                 "critic": learner.critic.state_dict(),
-                "actor_optimizer": learner.actor_optimizer.state_dict(),
+                "actor_optimizers": {stage: opt.state_dict() for stage, opt in learner.actor_optimizers.items()},
                 "critic_optimizer": learner.critic_optimizer.state_dict(),
-                "last_outcome_stage": last_outcome_stage,
                 "target_substep": target_substep, "target_distance": target_distance,
             },
         }, temporary)
@@ -234,9 +235,9 @@ def train_shots(env, base, args, log_dir, *, checkpoint=None):
         state = native.held_state.clone()
         positions = state[:, :3] - native.scene.env_origins
         selected = positions[::group_size]
-        if sigma and args.prioritize_misses and len(learner.actor.outcome_adjustments):
+        if sigma and args.prioritize_misses and learner.stage == "outcome":
             contexts = (state[:, :3] - native.hole)[:, [0, 2]] / state.new_tensor(half_range)
-            predicted = learner.actor.outcome_adjustments[-1].predict(contexts)[0].norm(dim=1)
+            predicted = learner.actor.outcome_adjustments[0].predict(contexts)[0].norm(dim=1)
             difficult = predicted >= predicted.quantile(0.75)
             weights = 0.5 + 2. * difficult.float()
             selected = positions[torch.multinomial(weights, len(selected), replacement=False)]
@@ -290,10 +291,9 @@ def train_shots(env, base, args, log_dir, *, checkpoint=None):
         for round_update in range(1, args.native_updates + 1):
             it = start_update + round_update - 1
             forecast_metrics = {}
-            if it == args.fine_after and learner.actor.fine is None and not learner.actor.outcome_adjustments:
-                learner.refine()
             sigma = max(0.008, 0.8 * math.exp(-it / 32))
-            if it in args.outcome_after:
+            enter_outcome = round_update == joint_updates + 1
+            if enter_outcome and not learner.actor.outcome_adjustments:
                 native.record_contact_geometry = True
                 with torch.no_grad():
                     _, duplicate_offset, _, _, _, duplicate_release = rollout(2, 0., measure_outcomes=True)
@@ -315,18 +315,19 @@ def train_shots(env, base, args, log_dir, *, checkpoint=None):
                     forecast_metrics["repeat_median_difference_mm"] = 1000. * duplicate_error.median().item()
                     forecast_metrics["repeat_p90_difference_mm"] = 1000. * duplicate_error.quantile(0.9).item()
                 print(json.dumps(forecast_metrics), flush=True)
-                learner.select_actor_parameters()
+            if enter_outcome:
+                learner.select_actor_parameters("outcome")
                 history.clear()
-                last_outcome_stage = it
-            if last_outcome_stage is not None:
-                sigma = max(0.005, 0.045 * math.exp(-(it - last_outcome_stage) / 30))
+            if learner.stage == "outcome":
+                outcome_index = round_update - joint_updates - 1
+                sigma = max(0.005, 0.045 * math.exp(-outcome_index / 30))
             with torch.no_grad():
                 start, old, noise, action, measured, released, reward, hit, passed = rollout(group, sigma)
             kl = learner.update(start, action, old, reward, sigma, group)
             count = it + 1
             miss, slope = measured[:, :3].norm(dim=1), measured[:, 3] / 0.15
             record = {
-                "update": count, "round_update": round_update, "episodes": n,
+                "update": count, "round_update": round_update, "stage": learner.stage, "episodes": n,
                 "hits": int(hit.sum()), "passes": int(passed.sum()),
                 "mean_shot_reward": reward.mean().item(),
                 "median_predicted_miss_mm": 1000 * miss.median().item(),
@@ -358,7 +359,8 @@ def train_shots(env, base, args, log_dir, *, checkpoint=None):
                     validation = rollout(1, 0.)
                     cleared = validation[-1]
                     record.update(validation_episodes=n, validation_passes=int(cleared.sum()))
-                    if stop_pass_rate and record["validation_passes"] / n >= stop_pass_rate:
+                    final_stage = learner.stage == "outcome" or joint_updates >= args.native_updates
+                    if final_stage and stop_pass_rate and record["validation_passes"] / n >= stop_pass_rate:
                         confirmation = rollout(1, 0.)[-1]
                         record.update(confirmation_episodes=n, confirmation_passes=int(confirmation.sum()))
                         target_met = record["confirmation_passes"] / n >= stop_pass_rate

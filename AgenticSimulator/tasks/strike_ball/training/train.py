@@ -6,8 +6,10 @@ from pathlib import Path
 
 
 def configure(env_cfg, agent_cfg) -> None:
-    """在创建源环境前应用训练配方中的种子。"""
+    """配置本轮的采样种子和两个动作修正阶段的切换点。"""
     env_cfg.seed = agent_cfg.seed
+    # 每次续训先更新关节修正，再把剩余迭代用于已有的结果修正分支。
+    agent_cfg.outcome_after = 300
 
 
 def train(
@@ -47,6 +49,8 @@ def train(
         "params_dir": str(params),
         "log_dir": str(output),
         "iterations": iterations,
+        "joint_updates": agent_cfg.outcome_after,
+        "outcome_updates": iterations - agent_cfg.outcome_after,
         "num_envs": env.unwrapped.num_envs,
     }
     write_json(output / "training_complete.json", result)

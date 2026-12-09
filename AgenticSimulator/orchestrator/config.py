@@ -9,7 +9,7 @@
 
 可以把本文件看成“配置检查站”：读取配置 → 补齐可选项 → 检查格式 →
 把框架需要的路径变成绝对路径。这里只检查配置，不启动容器或模拟器。
-每个任务在 session 中指定目标探测轮数和每轮需要比较的源候选数。
+每个任务在 session 中指定目标探测轮数、每轮源候选数和每次续训的迭代数。
 training_schedule 决定逐轮续训还是完成所有探测后统一续训，默认逐轮续训。
 """
 
@@ -162,7 +162,7 @@ def load_config(path: str | Path) -> dict:
     if session["timeout_sec"] is not None:
         _positive(session["timeout_sec"], "session.timeout_sec")
 
-    for name in ("target_probe_count", "source_candidates_per_round"):
+    for name in ("target_probe_count", "source_candidates_per_round", "training_iterations_per_request"):
         count = session.get(name)
         if type(count) is not int or count <= 0:
             raise ValueError(f"session.{name} is required and must be a positive integer")

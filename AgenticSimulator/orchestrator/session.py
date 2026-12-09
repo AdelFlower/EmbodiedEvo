@@ -14,7 +14,7 @@ Session.handle() 校验并分发 → executor.execute() 执行具体实验。
 
 一次请求可以涉及 source、target 两侧，因此“请求次数”和“实验次数”
 分别记录。请求被接收时分配编号，每侧进程启动时计数。目标探测在启动时占用一次配额。
-train 只涉及 source，每次固定续训 1000 iterations，默认使用 4096 个并行环境。
+train 只涉及 source，每次续训的迭代数来自任务配置，默认使用 4096 个并行环境。
 rollout 使用配置中的请求时限；train 和整批 validate 等待完成或报错返回。
 会话执行 target_probe_count 轮目标探测和候选比较。按 training_schedule 逐轮续训验收，
 或在所有轮次都完成 P0 探测和比较后选择一个候选续训验收。
@@ -52,7 +52,6 @@ from .session_client import receive, send
 
 # 此标识属于 AgenticSimulator 的校准会话协议，随 status 返回给客户端。
 SESSION_PROTOCOL = "sim-calibration-v1"
-TRAINING_ITERATIONS = 1000
 DEFAULT_TRAINING_NUM_ENVS = 4096
 
 
@@ -175,6 +174,7 @@ class Session:
         self.used = {"source": 0, "target": 0}
         self.target_probe_count = settings["target_probe_count"]
         self.source_candidates_per_round = settings["source_candidates_per_round"]
+        self.training_iterations_per_request = settings["training_iterations_per_request"]
         self.training_schedule = training_schedule(settings)
         self.round_stage = "awaiting_probe"
         self.rounds = []
@@ -238,7 +238,7 @@ class Session:
             "latest_policy_id": training["latest_policy_id"],
             "latest_policy_candidate": training["candidate_id"],
             "training_rounds_completed": len(training["policies"]),
-            "training_iterations_per_request": TRAINING_ITERATIONS,
+            "training_iterations_per_request": self.training_iterations_per_request,
             "training_num_envs_default": DEFAULT_TRAINING_NUM_ENVS,
             "requests_used": self.request_index,
             "experiments_used": dict(self.used),
@@ -409,7 +409,7 @@ class Session:
         if type(num_envs) is not int or num_envs < 1:
             raise RequestError("num_envs must be a positive integer")
 
-        # 第一版固定训练量和父策略选择，不采用 Agent 传入的 iterations 或 policy_id。
+        # 预算取自任务配置，父策略取自本轮探测记录。
         payload = {
             "op": "train",
             "environments": ["source"],
@@ -417,7 +417,7 @@ class Session:
             "candidate_round": candidate_round,
             "reason": reason.strip(),
             "policy_id": self.rounds[-1]["probe_policy_id"],
-            "iterations": TRAINING_ITERATIONS,
+            "iterations": self.training_iterations_per_request,
             "num_envs": num_envs,
         }
         return self._execute(payload, ["source"])

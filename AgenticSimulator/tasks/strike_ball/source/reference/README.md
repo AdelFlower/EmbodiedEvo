@@ -23,7 +23,7 @@
 
 本目录在工作区中只读。编辑工作区的 `source/physics.py`，把候选运行时需要的辅助文件放在 `source/` 中。宿主会单独归档源候选和 `training/` 配方。
 
-- `configure(env_cfg)` 在创建环境**之前**调用。每次从固定 P0 环境基准开始；训练时先执行训练配方的配置函数，再应用源物理。修改物体属性时，可以沿 `env_cfg.py` 中的物体定义找到 `scene.py` 中实际创建它的函数，核对最终写入的值。
+- `configure(env_cfg)` 在创建环境**之前**调用。每次从固定 P0 环境基准开始；训练时先执行训练配方的配置函数，再应用源物理。查看源场景设置时，从 [env_cfg.py](env_cfg.py) 找到物体使用的模型和创建函数，再看 [scene.py](scene.py) 在加载模型后设置了哪些属性。[assets/](assets/) 中有球和机械臂（含球拍）的原始 USD 模型。
 - `before_step(env, dt)` 在**每个物理子步**调用。此时原生环境已经应用关节动作，接下来会将场景数据写入仿真并推进 `dt` 秒。源环境在有效触球前托住球，触球后解除支撑。实现逐步作用时，需考虑原生环境写入外力的时机。
 
 ## 目标探测、候选比较和训练时机
@@ -42,13 +42,24 @@
 5. 用 `python scripts/env.py validate` 在固定目标环境验收新策略。宿主用一个批次种子初始化 100 个并行环境，每个环境分别采样初态并运行一个回合。宿主按批次种子和环境编号记录各回合的原生穿孔判定 `passed`。收齐 100 个结果后公开完成回合数 `episodes_completed`、成功数 `successes` 和成功率 `success_rate`。例如 73 个环境完整穿孔，成功率就是 0.73。
 6. 验收后查看 `next_action`。若为 `target_probe`，用刚验收的策略开始下一轮。若为 `finish`，运行 `python scripts/env.py finish` 提交最终策略及其源候选。
 
-击球任务的 `network.pt` 同时保存基础挥拍网络和动作修正网络。续训时恢复完整组合策略，固定基础挥拍和先前阶段的修正参数，用 PPO 更新当前阶段的动作分支。训练环境按 32 个一组采样，并行环境数使用 32 的正整数倍。P0 已累计 160 次更新；从 P0 新增 1000 次后，本轮计数为 1000，累计计数为 1160。阶段切换看累计计数。首次从 P0 续训会初始化其未保存的价值网络和优化器状态，之后的训练权重会保存这些状态。
+## 两阶段续训
+
+`network.pt` 保存基础挥拍、关节修正（修正1）和唯一的结果修正分支（修正2）。从头训练时，默认在前 120 次关节修正更新之后创建修正2，并根据源环境击球数据拟合其预测器。P0 已完成 160 次原生仿真训练更新，包含这两套修正。
+
+每次从父策略续训都继承两套修正的权重。它们共同生成动作，基础挥拍和已有的触球时刻、孔口偏差预测器保持冻结。工作区 `training/train.py` 的 `configure()` 指定本轮先训练修正1的迭代数（`agent_cfg.outcome_after`），其余预算用于修正2。默认配方在 500 次预算下按下表执行。
+
+| 本轮迭代 | PPO 更新的动作参数 | 训练日志的 `stage` |
+| --- | --- | --- |
+| 第 1～300 次 | 关节修正网络 `net` | `joint` |
+| 第 301～500 次 | 结果修正分支的动作网络 `policy` | `outcome` |
+
+从 P0 完成这 500 次后，累计计数为 660。下一次续训从本轮第 1 次重新训练关节修正。可以根据实验反馈编辑工作区训练配方，保证两个阶段各有至少一次迭代。每轮的 `training_complete.json` 分别记录两阶段的迭代数。首次从 P0 续训会初始化价值网络和优化器，后续 checkpoint 分别保存两套动作修正的优化器状态。训练按 32 个并行环境一组采样，并行环境数须为 32 的正整数倍。
 
 ## 修改续训奖励
 
 在工作区 `training/train.py` 的 `configure(env_cfg, agent_cfg)` 中设置 `env_cfg.rewards`。默认配置为空，PPO 使用原有的击球评分和预测模型更新。配置了奖励项后，训练器会为每个并行环境分别累加整拍中每次 `env.step()` 返回的奖励，以这个总分替换默认评分。此时 PPO 只用真实仿真回合更新。训练日志的 `mean_shot_reward` 是这一批回合总分的平均值，`passes` 仍由原生穿孔判定统计。
 
-例如，只奖励回合结束时已完整穿孔的球，可以在训练配方中这样写：
+例如，只奖励回合结束时已完整穿孔的球，可以先在训练配方中定义奖励函数。
 
 ```python
 from isaaclab.managers import RewardTermCfg
@@ -57,11 +68,12 @@ from isaaclab.managers import RewardTermCfg
 def passed_at_deadline(env):
     final_step = env.episode_length_buf >= env.max_episode_length
     return (final_step & env.passed).float()
+```
 
+在现有 `configure(env_cfg, agent_cfg)` 函数末尾追加下面这一行，保留函数中设置的种子和阶段切换点。
 
-def configure(env_cfg, agent_cfg):
-    env_cfg.seed = agent_cfg.seed
-    env_cfg.rewards = {"pass_at_deadline": RewardTermCfg(func=passed_at_deadline, weight=1.0)}
+```python
+env_cfg.rewards = {"pass_at_deadline": RewardTermCfg(func=passed_at_deadline, weight=1.0)}
 ```
 
 Isaac Lab 在每个控制步计算奖励时已应用权重和步长，训练器直接累加返回值。
@@ -74,4 +86,4 @@ Isaac Lab 在每个控制步计算奖励时已应用权重和步长，训练器�
 | [scene.py](scene.py)、[env.py](env.py) | 球与球拍的创建、接触检测、物理子步更新和完整穿孔的几何判定。 |
 | [adapter.py](adapter.py) | 物理接口的调用顺序、单回合执行、轨迹字段、腕部相机的安装位置、双视角录像和全景深度采集。 |
 | [ppo_network.py](ppo_network.py)、[ppo_outcome.py](ppo_outcome.py)、[ppo_shot.py](ppo_shot.py) | 基础挥拍与修正量如何组成动作、预测分支如何拟合、PPO 如何评分及恢复训练。 |
-| [policy/params/env.yaml](policy/params/env.yaml)、[policy/params/agent.yaml](policy/params/agent.yaml) | P0 环境的时间设置，以及初始续训配方的种子、阶段和采样参数。 |
+| [policy/params/env.yaml](policy/params/env.yaml)、[policy/params/agent.yaml](policy/params/agent.yaml) | P0 环境的时间设置，以及初始续训配方的种子和采样参数。 |

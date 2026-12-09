@@ -57,7 +57,7 @@ python scripts/env.py status
 | `latest_policy_id` | 最新成功登记的策略编号，初始为 `default`（P0） |
 | `latest_policy_candidate` | 训练出最新策略的源物理候选编号，首轮策略成功登记前为 `null` |
 | `training_rounds_completed` | 已成功训练并登记策略的轮数，不含 P0 |
-| `training_iterations_per_request` | 每次训练请求的新增迭代数，当前固定为 1000 |
+| `training_iterations_per_request` | 当前任务配置规定的每次续训新增迭代数 |
 | `training_num_envs_default` | 默认并行环境数量，当前为 4096 |
 | `requests_used` | 已登记的执行请求数，不是某一侧的实验次数 |
 | `experiments_used` | 两侧实际启动的进程数。源侧包括回放和训练，目标侧包括探测和验收 |
@@ -238,8 +238,7 @@ python scripts/env.py train --candidate-id c000002 --reason "比较各轮录像�
 
 - `--num-envs`：可选正整数；每次省略均使用默认值 4096，不继承上次命令的参数。
   手动指定时，并行环境数还需满足当前任务的训练要求，详见 `reference/README.md`。
-- 每次训练固定新增 1000 iterations，每 100 iterations 保存 checkpoint；不提供
-  `--iterations` 或保存间隔参数。
+- 运行 `python scripts/env.py status` 可查看 `training_iterations_per_request`。宿主在每次续训时传入这个预算，每 100 次迭代保存一次 checkpoint。
 - 训练在选定候选的源环境中运行，从最新策略的 checkpoint 继续；不提供
   `--policy-id`、目标环境训练、rollout 的回合编号或种子参数。
 
@@ -353,8 +352,8 @@ def train(env, agent_cfg, checkpoint, output_dir, iterations) -> dict:
 每轮会在固定基准上重新执行它，不从上一轮保存的 `env.yaml` 自动继承这些改动。
 
 `train` 接收已创建的原生环境 `env`、算法配置 `agent_cfg`、最新策略文件
-`checkpoint`、本轮新的输出目录 `output_dir` 和本轮新增迭代数 `iterations=1000`。
-训练入口从传入的 `checkpoint` 加载策略，按 `iterations` 指定的次数继续训练。
+`checkpoint`、本轮新的输出目录 `output_dir` 和宿主下发的本轮新增迭代数 `iterations`。
+训练入口从传入的 `checkpoint` 加载策略。若配方分为多个阶段，各阶段的迭代数之和应等于 `iterations`。
 具体训练算法和可恢复的训练状态由当前任务的训练配方和权重文件决定。
 训练入口负责学习、保存和记录日志，宿主负责创建和关闭仿真应用及原生环境。
 

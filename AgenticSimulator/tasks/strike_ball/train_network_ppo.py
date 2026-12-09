@@ -62,47 +62,37 @@ def main():
     parser.add_argument("--native-updates", type=int, default=420)
     parser.add_argument("--aim-reward", choices=("entrance",), default="entrance")
     parser.add_argument("--native-method", choices=("shot-model",), default="shot-model")
-    parser.add_argument("--fine-after", type=int, default=-1,
-                        help="Start fine spatial PPO after this many native shot-model updates")
     parser.add_argument("--align-contact", action=argparse.BooleanOptionalAction, default=True,
                         help="Let the shot actor learn a clock offset and reward consistent first contact timing")
-    parser.add_argument("--outcome-after", nargs="*", type=int,
-                        help="Start a landing-error-conditioned PPO head after each listed update (empty disables)")
+    parser.add_argument("--outcome-after", type=int, default=120,
+                        help="Train the joint adjustment for this many updates before adding the single outcome head")
     parser.add_argument("--outcome-samples", type=int, default=49152,
-                        help="Number of frozen native shots used to fit each landing predictor")
+                        help="Number of frozen native shots used to fit the landing predictor")
     parser.add_argument("--prioritize-misses", action=argparse.BooleanOptionalAction, default=None,
                         help="During outcome refinement, sample more starts where the frozen predictor expects a miss")
     parser.add_argument("--stop-pass-rate", type=float, default=0.85,
                         help="Finish native updates when two fresh full-range batches meet this rate (0 disables)")
     AppLauncher.add_app_launcher_args(parser)
     args = parser.parse_args()
-    if args.outcome_after is None:
-        args.outcome_after = []
-        if args.fine_after < 0:
-            args.outcome_after = [update for update in (120, 220, 320) if update < args.native_updates]
+    if args.outcome_after < 1:
+        parser.error("--outcome-after must be positive")
+    has_outcome_stage = args.outcome_after < args.native_updates
     if args.prioritize_misses is None:
-        args.prioritize_misses = bool(args.outcome_after)
+        args.prioritize_misses = has_outcome_stage
     if not 0. <= args.stop_pass_rate <= 1.:
         parser.error("--stop-pass-rate must be between 0 and 1")
     if args.num_envs < 32 or args.num_envs % 32 or min(args.warmup_updates, args.native_updates) < 1:
         parser.error("Use a positive number of updates and a positive multiple of 32 environments")
-    if args.prioritize_misses and not args.outcome_after:
+    if args.prioritize_misses and not has_outcome_stage:
         parser.error("--prioritize-misses uses an outcome refinement stage")
-    if args.outcome_after:
-        if args.outcome_samples < 128:
-            parser.error("Outcome refinement needs at least 128 outcome samples")
-        if sorted(set(args.outcome_after)) != args.outcome_after or not all(
-            args.fine_after < v < args.native_updates and v >= 0 for v in args.outcome_after
-        ):
-            parser.error("Outcome stages must increase, follow any fine stage, and precede the final update")
+    if has_outcome_stage and args.outcome_samples < 128:
+        parser.error("Outcome refinement needs at least 128 outcome samples")
     if args.reference_flight <= 0:
         parser.error("--reference-flight must be positive")
     if args.contact_window < 0:
         parser.error("--contact-window must be nonnegative")
     if args.evaluation_episodes < 1:
         parser.error("--evaluation-episodes must be positive")
-    if args.fine_after < -1:
-        parser.error("--fine-after must be -1 or a nonnegative update index")
     enter_run_directory(args.run_dir)
     log_dir = Path.cwd() / "neural_ppo"
     log_dir.mkdir(exist_ok=False)
@@ -133,7 +123,6 @@ def main():
                 "reference_flight": args.reference_flight,
                 "contact_window": args.contact_window,
                 "sample_x_m": SAMPLE_X, "sample_y_m": SAMPLE_Y, "sample_z_m": SAMPLE_Z,
-                "fine_after": args.fine_after,
                 "align_contact": args.align_contact,
                 "outcome_after": args.outcome_after, "outcome_samples": args.outcome_samples,
                 "prioritize_misses": args.prioritize_misses,
