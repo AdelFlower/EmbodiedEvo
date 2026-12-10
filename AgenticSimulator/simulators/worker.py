@@ -31,7 +31,7 @@ iterations 和 num_envs（默认 4096）。源 rollout 指定 candidate_id 时�
 训练代码使用独立 CandidateStore 归档；training-state.json 保存候选、策略链
 和最新策略位置，仅记录当前会话，不提供跨会话恢复。
 session 传入 timeout_sec=None 时，等待 GPU、执行和反馈发布均不设请求时限；
-训练和部署验收使用此模式，等待子进程完成或报错。rollout 使用传入的有限时限。
+训练和部署验收使用此模式。训练报告写出后单独限制退出等待时间。rollout 使用传入的有限时限。
 子进程将 adapter 输出写入 output_dir，向 report_path 写入：
     {"ok": true, "result": <adapter 返回字典>}
 预期实验失败使用 ok=false，可在 error 中保存诊断，已有 result 仍保留。
@@ -62,6 +62,7 @@ from AgenticSimulator.orchestrator.session_runner import stop_process
 
 
 IMPORT_ROOT = Path(__file__).resolve().parents[2]
+TRAINING_SHUTDOWN_GRACE_SEC = 60
 SOURCE_RESULT_FIELDS = (
     "op", "candidate_id", "training_candidate_id", "policy_id", "parent_policy_id",
     "latest_policy_id", "returncode", "diagnostic",
@@ -305,6 +306,30 @@ class ExperimentExecutor:
         self.training_state = state
         return policy_id
 
+    def _wait_for_exit(self, job, report_path, deadline):
+        """返回 (退出码, 超时原因)。只在训练报告出现后启动关闭倒计时。"""
+        timeout_error = "request_timeout"
+        if job["op"] == "train":
+            # 报告在本次请求的独立目录内原子写入。训练期间同时关注进程提前退出。
+            while not report_path.is_file():
+                remaining = None if deadline is None else deadline - time.monotonic()
+                interval = 1 if remaining is None else max(0.0, min(1, remaining))
+                try:
+                    return self.process.wait(timeout=interval), None
+                except subprocess.TimeoutExpired:
+                    if deadline is not None and time.monotonic() >= deadline:
+                        return None, timeout_error
+            shutdown_deadline = time.monotonic() + TRAINING_SHUTDOWN_GRACE_SEC
+            if deadline is None or shutdown_deadline <= deadline:
+                deadline = shutdown_deadline
+                timeout_error = "shutdown_timeout"
+
+        remaining = None if deadline is None else max(0.0, deadline - time.monotonic())
+        try:
+            return self.process.wait(timeout=remaining), None
+        except subprocess.TimeoutExpired:
+            return None, timeout_error
+
     def _run_one(self, environment, job, private_dir, deadline, on_start):
         """等待资源并运行一侧；进程停止后才能释放 GPU 槽位。"""
         result = {"ok": False, "result": {}}
@@ -357,15 +382,12 @@ class ExperimentExecutor:
                         self.process.stdin.close()
                     except BrokenPipeError:
                         pass
-                try:
-                    # Popen.wait(timeout=None) 等待进程退出，训练报错也会正常结束等待。
-                    remaining = None if deadline is None else max(0.0, deadline - time.monotonic())
-                    returncode = self.process.wait(timeout=remaining)
-                except subprocess.TimeoutExpired:
-                    return {**result, "error": "request_timeout"}
+                report_path = Path(job["report_path"])
+                returncode, timeout_error = self._wait_for_exit(job, report_path, deadline)
+                if timeout_error:
+                    return {**result, "error": timeout_error}
 
             result["returncode"] = returncode
-            report_path = Path(job["report_path"])
             if not report_path.is_file():
                 return {**result, "error": "missing_report"}
             try:

@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import argparse
 from datetime import datetime
+import faulthandler
 import importlib
 import importlib.util
 import json
@@ -26,6 +27,15 @@ import sys
 import traceback
 
 from AgenticSimulator.orchestrator.files import write_json
+
+
+TRAINING_SHUTDOWN_TRACE_SEC = 30
+
+
+def log_training_shutdown(message: str) -> None:
+    # Kit 可重定向 sys.stderr；原始标准错误直接连接本次请求的 stderr.log。
+    timestamp = datetime.now().astimezone().isoformat(timespec="seconds")
+    print(f"{timestamp} [training shutdown] {message}", file=sys.__stderr__, flush=True)
 
 
 def load_adapter(entry: str):
@@ -63,6 +73,16 @@ def run_job(job: dict) -> dict:
     launcher = None
     adapter = None
     report = {"ok": False, "result": {}}
+    trace_scheduled = False
+
+    def save_report():
+        nonlocal trace_scheduled
+        write_json(Path(job["report_path"]), report)
+        if job["op"] == "train" and not trace_scheduled:
+            log_training_shutdown("Execution report saved")
+            # 保持计时直到进程退出，覆盖环境清理、Kit 关闭和解释器退出。
+            faulthandler.dump_traceback_later(TRAINING_SHUTDOWN_TRACE_SEC, file=sys.__stderr__)
+            trace_scheduled = True
 
     def record_error(exc, stage):
         detail = {
@@ -78,7 +98,7 @@ def run_job(job: dict) -> dict:
             # 清理错误不能覆盖最初的执行错误。
             report.setdefault("cleanup_errors", []).append(detail)
         # 立即保存失败报告及日志，避免 Kit 退出时丢失尚未输出的异常信息。
-        write_json(Path(job["report_path"]), report)
+        save_report()
         traceback.print_exc()
         sys.stderr.flush()
 
@@ -137,11 +157,15 @@ def run_job(job: dict) -> dict:
                     record_error(exc, "adapter_close")
             # Kit 快速关闭可能直接结束进程，必须在关闭应用前保存执行报告。
             # worker 仍等待进程退出，并结合退出码判断执行状态。
-            write_json(Path(job["report_path"]), report)
+            save_report()
         finally:
             if launcher is not None:
                 try:
+                    if job["op"] == "train":
+                        log_training_shutdown("Entering Isaac Sim app.close()")
                     launcher.app.close()
+                    if job["op"] == "train":
+                        log_training_shutdown("Isaac Sim app.close() returned")
                 except BaseException as exc:
                     record_error(exc, "app_close")
 
@@ -194,6 +218,8 @@ def main(argv: list[str] | None = None) -> int:
         sys.stderr.flush()
 
     write_json(report_path, report)
+    if job.get("op") == "train":
+        log_training_shutdown("Final report saved; exiting Python")
     return 0 if report["ok"] else 1
 
 
