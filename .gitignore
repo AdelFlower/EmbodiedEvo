@@ -58,3 +58,4 @@ auth.json
 tests/
 test_*.py
 *_test.py
+AgenticSimulator/tasks/strike_ball_target/runs
